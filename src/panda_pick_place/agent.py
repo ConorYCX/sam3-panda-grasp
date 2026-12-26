@@ -102,12 +102,11 @@ Final Answer: <结果>
 # ---------------------------------------------------------------------------
 # 默认使用阿里通义千问 DashScope 兼容接口
 # API Key 申请地址: https://dashscope.console.aliyun.com/apiKey
-# 安全提示：切勿把真实 API Key 硬编码进源码（会随 Git 仓库公开泄漏）。
 # 运行前用环境变量传入：export AGENT_LLM_API_KEY=sk-xxx
 # 若用专属工作空间接口，另设：export AGENT_LLM_BASE_URL=https://.../compatible-mode/v1
 DEFAULT_LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_LLM_MODEL = "qwen3.8-max"  # 可选: qwen-turbo(快/便宜), qwen-plus(均衡), qwen-max(强)
-DEFAULT_LLM_API_KEY = ""  # 留空，强制通过环境变量/命令行传入，避免密钥入库
+DEFAULT_LLM_API_KEY = "" 
 
 
 class LLMClient:
