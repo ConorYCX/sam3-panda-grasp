@@ -101,10 +101,10 @@ Final Answer: <结果>
 # 默认 LLM 配置（修改这里即可换模型/换平台）
 # ---------------------------------------------------------------------------
 # 默认使用阿里通义千问 DashScope 兼容接口
-# API Key 申请地址: https://dashscope.console.aliyun.com/apiKey
+# API Key 申请地址: https://ws-taaf5d3ibt69psyh.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
 # 运行前用环境变量传入：export AGENT_LLM_API_KEY=sk-xxx
 # 若用专属工作空间接口，另设：export AGENT_LLM_BASE_URL=https://.../compatible-mode/v1
-DEFAULT_LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+DEFAULT_LLM_BASE_URL = "https://ws-taaf5d3ibt69psyh.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 DEFAULT_LLM_MODEL = "qwen3.8-max"  # 可选: qwen-turbo(快/便宜), qwen-plus(均衡), qwen-max(强)
 DEFAULT_LLM_API_KEY = "" 
 
