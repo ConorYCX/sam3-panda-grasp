@@ -1,0 +1,2 @@
+# Compatibility entry point; use the same complete GPU dependencies as the project root.
+-r ../requirements.txt

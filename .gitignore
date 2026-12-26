@@ -1,0 +1,48 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# ---- 模型权重（体积大，用 scripts/download_sam.py 等按需下载，不入库）----
+checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.ckpt
+
+# ---- GraspGenX 权重与夹爪资产（按需下载）----
+grasp_checkpoints/
+grasp_assets/
+
+# ---- 本地依赖 wheel 缓存（二进制，不入库）----
+dependence/wheels/
+*.whl
+
+# ---- 运行产物（每次运行重新生成，含 npy/png/mp4，可达数百 MB）----
+outputs/
+
+# ---- 环境变量与密钥（严禁入库）----
+.env
+.env.*
+*.key
+*.pem
+secrets.json
+
+# ---- 操作系统 / 编辑器 ----
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+.qoder/

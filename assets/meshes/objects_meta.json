@@ -1,0 +1,51 @@
+{
+  "blue_cube": {
+    "shape": "box (正方体)",
+    "geom_type": "native box",
+    "size_cm": [4.0, 4.0, 4.0],
+    "color": "blue",
+    "sam3_prompt": "blue cube",
+    "mass_kg": 0.05
+  },
+  "object_a": {
+    "shape": "hexagonal prism (正六棱柱)",
+    "geom_type": "mesh",
+    "mesh_file": "hex_prism.obj",
+    "size_cm": [4.33, 5.0, 5.0],
+    "color": "red",
+    "sam3_prompt": "red block",
+    "n_verts": 12,
+    "n_faces": 20,
+    "mass_kg": 0.05
+  },
+  "object_b": {
+    "shape": "cylinder (圆柱)",
+    "geom_type": "native cylinder",
+    "size_cm": [4.4, 4.4, 5.0],
+    "color": "green",
+    "sam3_prompt": "green object",
+    "mass_kg": 0.05
+  },
+  "object_c": {
+    "shape": "square frustum (正四棱台)",
+    "geom_type": "mesh",
+    "mesh_file": "square_frustum.obj",
+    "size_cm": [5.0, 5.0, 4.5],
+    "color": "yellow",
+    "sam3_prompt": "yellow block",
+    "n_verts": 8,
+    "n_faces": 12,
+    "mass_kg": 0.05
+  },
+  "object_d": {
+    "shape": "triangular prism (正三棱柱)",
+    "geom_type": "mesh",
+    "mesh_file": "tri_prism.obj",
+    "size_cm": [4.85, 5.6, 5.0],
+    "color": "purple",
+    "sam3_prompt": "purple block",
+    "n_verts": 6,
+    "n_faces": 8,
+    "mass_kg": 0.05
+  }
+}
