@@ -96,13 +96,16 @@ SYSTEM_PROMPT = """\
 4. plan_grasps()
 5. execute_grasp(candidate_index=0, target_basket="目标篮子")
 6. check_success(object_name="body名")
-7. 失败则 rewind_arm → 尝试下一个 candidate_index
+7. 失败则 rewind_arm → 重新 capture_and_segment + plan_grasps → 再 execute_grasp
+   （抓取会推动物体，旧候选一律作废，不许直接换 candidate_index 复用）
 
 ## 多物体分拣
 当用户要求把不同物体放到不同篮子时，对每个物体重复步骤 3-6，\
 在 execute_grasp 中指定不同的 target_basket。已经 check_success 成功的物体不要再处理。
 
 ## 结束条件
+- execute_grasp 每次返回后，下一步必须是 check_success(object_name=它返回的 object_body)，\
+不得跳过、不得改做别的工具、不得直接给 Final Answer
 - 任务涉及的每个目标物体都要调用一次 check_success 并得到 success=true，之后才能给 Final Answer
 - 只要有一个目标没能确认入篮，Final Answer 必须以“任务失败”开头，并说明是哪个物体
 
@@ -112,9 +115,10 @@ SYSTEM_PROMPT = """\
 - 篮子: "orange box" 或 "black box"（SAM3 对 box 这个词得分最高）
 
 ## 重试策略
-- 失败后 rewind_arm，尝试下一个 candidate_index
-- 连续 3 次失败后重新 capture_and_segment + plan_grasps
-- 最多 5 次，超过报告失败
+- execute_grasp 失败后：check_success → rewind_arm → capture_and_segment → plan_grasps → execute_grasp
+- 抓取会推动物体，所以每次重试都必须重新感知；plan_grasps / execute_grasp 若报“已过期/已作废”，
+  说明你漏了 capture_and_segment
+- 同一个物体最多重试 3 次，仍失败就跳过它继续下一个物体，最后在 Final Answer 里说明
 
 ## 输出格式
 每步:
@@ -294,6 +298,8 @@ class AgentStep:
     action: dict | None
     observation: dict | None
     timestamp: float
+    frame_start: int = 0  # 录像帧号：工具开始执行前
+    frame_end: int = 0    # 录像帧号：工具执行完成后
 
 
 def agent_loop(
@@ -328,6 +334,10 @@ def agent_loop(
     # 物理裁判状态：attempted 记录执行过抓取的物体，checked 记录每个物体最近一次裁判结果
     attempted_objects: set[str] = set()
     checked_objects: dict[str, bool] = {}
+    # 硬约束：execute_grasp 之后必须先用 check_success 确认同一个物体。
+    # 提示语管不住的模型在这里被拦住，否则它会去反复感知一个已经入篮的物体。
+    pending_check: str | None = None
+    refused_checks = 0
 
     for step_num in range(1, max_steps + 1):
         if verbose:
@@ -353,7 +363,8 @@ def agent_loop(
             final_answer = response_text.split("Final Answer:")[-1].strip()
             if verbose:
                 print(f"Final Answer: {final_answer}")
-            steps.append(AgentStep(step_num, thought, None, None, time.time()))
+            steps.append(AgentStep(step_num, thought, None, None, time.time(),
+                                   tools.frame_count, tools.frame_count))
             break
 
         if action is None:
@@ -363,7 +374,8 @@ def agent_loop(
                 "role": "user",
                 "content": "请输出一个 Action（JSON 格式）或 Final Answer 来结束任务。",
             })
-            steps.append(AgentStep(step_num, thought, None, None, time.time()))
+            steps.append(AgentStep(step_num, thought, None, None, time.time(),
+                                   tools.frame_count, tools.frame_count))
             continue
 
         # Execute the tool
@@ -372,7 +384,23 @@ def agent_loop(
         if verbose:
             print(f"Action: {tool_name}({json.dumps(tool_args, ensure_ascii=False)})")
 
-        observation = tools.dispatch(tool_name, tool_args)
+        frame_start = tools.frame_count
+        violating = (pending_check is not None
+                     and not (tool_name == "check_success"
+                              and str(tool_args.get("object_name", "")) == pending_check))
+        if violating and refused_checks < 2:
+            # 不执行工具，把违规动作退回给模型
+            refused_checks += 1
+            observation = {
+                "status": "error",
+                "message": f"违反流程：上一步抓取的是 {pending_check}，必须先确认它是否入篮",
+                "hint": f"下一步只能调用 check_success(object_name=\"{pending_check}\")",
+            }
+        else:
+            if violating:
+                # 连续拒绝两次后放行，避免模型在同一个死循环里耗尽步数
+                pending_check = None
+            observation = tools.dispatch(tool_name, tool_args)
         if verbose:
             print(f"Observation: {json.dumps(observation, ensure_ascii=False, indent=2)}")
 
@@ -381,12 +409,17 @@ def agent_loop(
             body = observation.get("object_body")
             if body:
                 attempted_objects.add(str(body))
+                pending_check = str(body)
+                refused_checks = 0
         if (tool_name == "check_success" and isinstance(observation, dict)
                 and "success" in observation):
-            checked_objects[str(observation.get("object_name", "?"))] = bool(
-                observation["success"])
+            checked_name = str(observation.get("object_name", "?"))
+            checked_objects[checked_name] = bool(observation["success"])
+            if pending_check == checked_name:
+                pending_check = None
 
-        steps.append(AgentStep(step_num, thought, action, observation, time.time()))
+        steps.append(AgentStep(step_num, thought, action, observation, time.time(),
+                               frame_start, tools.frame_count))
 
         # Feed observation back to LLM
         messages.append({"role": "assistant", "content": response_text})
@@ -431,6 +464,8 @@ def agent_loop(
                 "thought": s.thought,
                 "action": s.action,
                 "observation": s.observation,
+                "frame_start": s.frame_start,
+                "frame_end": s.frame_end,
             }
             for s in steps
         ],

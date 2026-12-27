@@ -188,7 +188,7 @@ python scripts/run_agent.py --instruction "把蓝色方块放进橙色篮子" \
   --max-steps 15 --record --output outputs/accept_agent
 ```
 
-检查通过标准：前三类的 `result.json` 中 `success` 为 `true`；智能体的 `agent_log.json` 中 `success` 为 `true`（执行过抓取的每个物体都经物理裁判 `check_success` 确认入篮）。智能体每次任务允许在最大步数内自行换候选重试，个别物体对抓取参数敏感时可在指令中明确目标并适当增加 `--max-steps`。`run_agent.py` 的 `--realtime` 把物理节拍对齐墙钟时间，无窗口时也生效，只是整轮跑得更慢。
+检查通过标准：前三类的 `result.json` 中 `success` 为 `true`；智能体的 `agent_log.json` 中 `success` 为 `true`（执行过抓取的每个物体都经物理裁判 `check_success` 确认入篮）。智能体每次任务允许在最大步数内重试，但抓取会推动物体：工具层在每次 `execute_grasp` 后作废旧候选，重试必须重新 `capture_and_segment` + `plan_grasps`；抓取后未先 `check_success` 确认同一物体的下一步会被循环直接拒绝（连续两次后放行）。个别物体对抓取参数敏感时可在指令中明确目标并适当增加 `--max-steps`。`run_agent.py` 的 `--realtime` 把物理节拍对齐墙钟时间，无窗口时也生效，只是整轮跑得更慢。
 
 带窗口观察动画：
 

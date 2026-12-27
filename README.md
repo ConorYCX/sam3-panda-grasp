@@ -22,17 +22,19 @@
 
 指令：`把红色物体放进橙色篮子，绿色物体放进黑色篮子`
 
-[![智能体跨篮子分拣：红六棱柱入橙篮、绿圆柱入黑篮](docs/media/agent_sort_two_final.png)](docs/media/agent_sort_two.mp4)
+<img src="docs/media/agent_sort_two.gif" width="820" alt="智能体跨篮子分拣：红六棱柱入橙篮、绿圆柱入黑篮，右侧终端面板同步显示每步 Thought / Action / Observation">
 
-> ▶ 11 步、62 s 完成，两个物体都通过物理裁判（[播放视频](docs/media/agent_sort_two.mp4)，41 s / 3.5 MB）
+> ▶ 10 步、63 s 完成，两个物体都通过物理裁判（动图 59 s / 4.8 MB，[原片 mp4](docs/media/agent_sort_two.mp4)）。右侧面板按录像帧号对齐，文字像终端一样逐行出现：青色是当前步骤，绿色是该步的工具返回。
 
 <table>
 <tr>
-<td align="center"><b>模式 ① 纯 SAM 3</b><br><a href="docs/media/sam3_only.mp4"><img src="docs/media/sam3_only_segmentation.png" width="260"></a><br>分割叠加 · <a href="docs/media/sam3_only.mp4">视频</a></td>
-<td align="center"><b>模式 ③ SAM 3 + GraspGenX</b><br><a href="docs/media/ggx_sequence.mp4"><img src="docs/media/ggx_sequence_home.png" width="260"></a><br>三物体入篮、手臂回起点 · <a href="docs/media/ggx_sequence.mp4">视频</a></td>
-<td align="center"><b>模式 ② 颜色分割 + GraspGenX</b><br><a href="docs/media/ggx_color_only.mp4"><img src="docs/media/ggx_color_only_home.png" width="260"></a><br>蓝方块入篮、手臂回起点 · <a href="docs/media/ggx_color_only.mp4">视频</a></td>
+<td align="center"><b>模式 ① 纯 SAM 3</b><br><img src="docs/media/sam3_only.gif" width="260"><br>分割叠加 · <a href="docs/media/sam3_only.mp4">原片</a></td>
+<td align="center"><b>模式 ③ SAM 3 + GraspGenX</b><br><img src="docs/media/ggx_sequence.gif" width="260"><br>三物体入篮、手臂回起点 · <a href="docs/media/ggx_sequence.mp4">原片</a></td>
+<td align="center"><b>模式 ② 颜色分割 + GraspGenX</b><br><img src="docs/media/ggx_color_only.gif" width="260"><br>蓝方块入篮、手臂回起点 · <a href="docs/media/ggx_color_only.mp4">原片</a></td>
 </tr>
 </table>
+
+> GitHub 不内嵌播放 mp4，所以这里用 GIF 展示；`docs/media/*.mp4` 保留为原片。智能体动图里的终端面板由 `scripts/annotate_agent_video.py` 按 `agent_log.json` 的 `frame_start` / `frame_end` 烧进画面：每行文字隔 `--line-interval` 帧出现一步，每步结束后画面停 `--hold` 帧供阅读，所以动图比原片长。
 
 ## ✨ 特性
 
@@ -141,10 +143,12 @@ python scripts/run_agent.py --instruction "把红色物体放进橙色篮子，�
 |---|---|---|---|
 | `list_scene_objects` | 物体清单（外观与建议提示词，**不含坐标**） | `execute_grasp` | 执行候选并放进 `basket` / `basket_b` |
 | `capture_and_segment` | 拍照并分割目标与篮子 | `check_success` | 物理裁判：物体是否静止在篮内 |
-| `plan_grasps` | GraspGenX 候选 + 物理漏斗排序 | `rewind_arm` | 平滑收回机械臂，准备换候选 |
+| `plan_grasps` | GraspGenX 候选 + 物理漏斗排序 | `rewind_arm` | 平滑收回机械臂，准备重新感知 |
 
 - 优先级：命令行 `--api-key/--base-url/--model` > 环境变量（含 `.env`）> `agent.py` 的 `DEFAULT_LLM_*`。
 - `--max-steps` 默认 15（多物体建议 20~30），`--sam-threshold` 默认 0.3，`--record` 写 `overview.mp4` 与每次拍照的 `capture_NN_*.png`。
+- 抓取会推动物体：每次 `execute_grasp` 后工具层作废旧帧与旧候选，重试必须重新 `capture_and_segment` + `plan_grasps`；分割在常规阈值失败时自动降到 0.6×（下限 0.15）重试一次并报告实际阈值。
+- 循环层硬约束：抓取后下一步必须是 `check_success` 确认同一物体，违规动作不执行工具（连续两次后放行）；这两条守卫由 `tests/test_agent_guard.py` 覆盖。
 - 成功判定：抓过的每个物体都要被 `check_success` 确认入篮、且没有物体最近一次裁判失败；`agent_log.json` 里的 `confirmed_objects` / `unconfirmed_objects` / `rejected_objects` 给出逐物体结论，进程退出码 `0` / `2` 对应全部确认 / 未全部确认。
 
 ## 🗂️ 目录
@@ -167,16 +171,16 @@ tests/                      离线单元测试
 | 模式 | 任务 | 结果 | 关键数据 |
 |---|---|---|---|
 | ① 纯 SAM 3 | 蓝方块 → 橙篮 | ✅ | `Coor1` 误差 0.98 mm，`Coor2` 误差 0.20 mm |
-| ② 颜色分割 + GraspGenX | 蓝方块 → 橙篮 | ✅ | 100 候选中 7 个可执行，首个候选一次抓起（录像 23 s） |
-| ③ SAM 3 + GraspGenX | 蓝方块、红六棱柱、黄四棱台依次入橙篮 | ✅ 3/3 | 三个物体分别用 2、1、5 次尝试（录像 114 s） |
-| ④ LLM 智能体 | 红 → 橙篮、绿 → 黑篮 | ✅ | 11 步、62 s，两个物体均经裁判确认 |
+| ② 颜色分割 + GraspGenX | 蓝方块 → 橙篮 | ✅ | 100 候选中 7 个可执行，首个候选一次抓起（动图 23 s） |
+| ③ SAM 3 + GraspGenX | 蓝方块、红六棱柱、黄四棱台依次入橙篮 | ✅ 3/3 | 三个物体各用 1 次尝试（动图 68 s） |
+| ④ LLM 智能体 | 红 → 橙篮、绿 → 黑篮 | ✅ | 10 步、63 s，两个物体均经裁判确认 |
 
-GraspGenX 采样带随机性，每次运行的可执行候选数与尝试次数会变；表中 ②③ 两行对应 `docs/media` 里的录像。
+GraspGenX 采样带随机性，每次运行的可执行候选数与尝试次数会变；表中 ②③ 两行对应 `docs/media` 里的动图。
 
 ## 🧪 测试
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 MUJOCO_GL=egl python -m pytest -q   # 62 passed，离线、不需要权重
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 MUJOCO_GL=egl python -m pytest -q   # 65 passed，离线、不需要权重
 ```
 
 单元测试用接口替身与合成 RGB-D 验证感知、坐标数学、IK 与工具解析，不能替代真实权重与真实接触的端到端运行；端到端验收看各模式 `result.json` / `agent_log.json` 的 `success`。

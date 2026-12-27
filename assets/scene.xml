@@ -91,7 +91,7 @@
       <geom name="object_b_geom" type="cylinder" size="0.025 0.025" mass="0.05"
             material="object_green" friction="1.5 0.02 0.002" condim="4"/>
     </body>
-    <body name="object_c" pos="0.70 0.03 0.0005">
+    <body name="object_c" pos="0.58 0.00 0.0005">
       <freejoint name="object_c_joint"/>
       <geom name="object_c_geom" type="mesh" mesh="square_frustum_mesh" mass="0.05"
             material="object_yellow" friction="1.2 0.01 0.001" condim="4"/>
@@ -106,7 +106,7 @@
   <keyframe>
     <!-- qpos order: 7 arm + 2 gripper + cube(7) + object_a..d(4*7) = 44 -->
     <key name="home"
-         qpos="-1 0 0 -1.57079 0 1.57079 -0.7853 0.04 0.04 0.45 -0.18 0.0205 1 0 0 0  0.50 -0.33 0.0005 1 0 0 0  0.62 -0.16 0.0005 1 0 0 0  0.70 0.03 0.0005 1 0 0 0  0.28 -0.20 0.0005 1 0 0 0"
+         qpos="-1 0 0 -1.57079 0 1.57079 -0.7853 0.04 0.04 0.45 -0.18 0.0205 1 0 0 0  0.50 -0.33 0.0005 1 0 0 0  0.62 -0.16 0.0005 1 0 0 0  0.58 0.00 0.0005 1 0 0 0  0.28 -0.20 0.0005 1 0 0 0"
          ctrl="-1 0 0 -1.57079 0 1.57079 -0.7853 255"/>
   </keyframe>
 </mujoco>

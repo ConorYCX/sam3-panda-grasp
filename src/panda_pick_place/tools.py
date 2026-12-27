@@ -108,6 +108,7 @@ class _SegmentCache:
     candidates: GraspCandidates | None = None
     executable: list[tuple[int, np.ndarray, dict]] = field(default_factory=list)
     target_body: str = ""  # Resolved MuJoCo body name of the segmented target
+    stale: bool = False  # True once the arm may have moved the object
 
 
 class RobotTools:
@@ -186,6 +187,7 @@ class RobotTools:
         self._overview = None
         self._record_dir: Path | None = None
         self._next_frame = 0.0
+        self._frame_count = 0
         self._capture_index = 0
         if record is not None:
             import cv2
@@ -241,6 +243,7 @@ class RobotTools:
         if self._video is not None and self.data.time >= self._next_frame:
             self._video.write(self._cv2.cvtColor(self._render_overview(), self._cv2.COLOR_RGB2BGR))
             self._next_frame += 0.05
+            self._frame_count += 1
         if self._realtime:
             remaining = self._wall_origin + (self.data.time - self._sim_origin) - time.monotonic()
             if remaining > 0:
@@ -250,6 +253,16 @@ class RobotTools:
                 # gap this large is idle time rather than lag: re-anchor instead
                 # of letting the arm fast-forward to catch up with the wall clock.
                 self._wall_origin, self._sim_origin = time.monotonic(), self.data.time
+
+    @property
+    def frame_count(self) -> int:
+        """Frames written to the overview video so far; 0 when not recording.
+
+        The agent log stores this next to every step, so a recording can be
+        annotated with the thought and action that produced each stretch of
+        frames without guessing how wall-clock time maps onto simulated time.
+        """
+        return self._frame_count
 
     def _render_overview(self) -> np.ndarray:
         """Third-person overview frame, the same camera the fixed pipeline records."""
@@ -401,36 +414,69 @@ class RobotTools:
             "hint": "这是场景清单（有什么），不含位置。用 suggested_prompt 调 capture_and_segment 让相机定位物体",
         }
 
+    def _segment_with_fallback(self, segmenter, rgb: np.ndarray,
+                               names: tuple[str, ...] | None,
+                               prompts: dict[str, str],
+                               ) -> tuple[dict[str, Segmentation], float]:
+        """Segment at the configured threshold, then retry once at a lower one.
+
+        An object the gripper has already pushed can score below the configured
+        threshold while still being clearly in view; the retry recovers that
+        case, and the threshold that finally worked is returned so the caller
+        can tell a shaky detection from a solid one.
+        """
+        original = getattr(segmenter, "confidence_threshold", None)
+        processor = getattr(segmenter, "processor", None)
+        original_processor = getattr(processor, "confidence_threshold", None)
+        last: PerceptionError | None = None
+        try:
+            for threshold in (self._sam_threshold, max(0.15, self._sam_threshold * 0.6)):
+                if original is not None:
+                    segmenter.confidence_threshold = threshold
+                if original_processor is not None:
+                    processor.confidence_threshold = threshold
+                try:
+                    return segmenter.segment(rgb, names=names, prompts=prompts), threshold
+                except PerceptionError as error:
+                    last = error
+        finally:
+            if original is not None:
+                segmenter.confidence_threshold = original
+            if original_processor is not None:
+                processor.confidence_threshold = original_processor
+        raise last
+
     def capture_and_segment(self, prompt: str, basket_prompt: str = "orange box") -> dict[str, Any]:
         """拍摄 RGB-D 帧并用 SAM3 分割目标物体和篮子。
 
         篮子只在首次调用时分割并缓存（因为物体放入篮子后会遮挡篮底，
         后续帧无法重新估计篮底位置）。后续调用只分割目标物体，复用缓存的 basket_floor。
         如果传入不同的 basket_prompt，则重新分割篮子。
+
+        这是唯一会重新拍照的工具，因此也是物体被夹爪移动后唯一可信的定位来源：
+        调用成功会刷新缓存，任何失败都会让缓存保持过期，plan_grasps 与
+        execute_grasp 会拒绝继续使用旧帧。
         """
         frame = self.camera.capture()
         segmenter = self._get_segmenter(prompt, basket_prompt)
+        # 从这里起旧缓存一律不可信，失败时不能让旧帧继续驱动抓取
+        self._cache.stale = True
 
         # 每个篮子的 SAM3 底面估计只算一次（物体入篮后会遮挡篮底，无法重估）
         basket_floors = dict(self._cache.basket_floors)
-        if basket_prompt not in basket_floors:
-            # 分割目标 + 篮子（失败直接报错）
-            segments = segmenter.segment(
-                frame.rgb,
-                prompts={"cube": prompt, "basket": basket_prompt},
-            )
+        known_basket = basket_prompt in basket_floors
+        segments, threshold = self._segment_with_fallback(
+            segmenter, frame.rgb,
+            names=("cube",) if known_basket else None,
+            prompts=({"cube": prompt} if known_basket
+                     else {"cube": prompt, "basket": basket_prompt}),
+        )
+        if not known_basket:
             basket_floors[basket_prompt] = estimate_basket_floor(
                 frame, self.camera.calibration, segments["basket"])
-        else:
-            # 只分割目标物体，复用缓存的篮子底面
-            segments = segmenter.segment(
-                frame.rgb,
-                names=("cube",),
-                prompts={"cube": prompt},
-            )
         basket_floor = basket_floors[basket_prompt]
 
-        # 缓存结果供后续 plan_grasps 使用
+        # 缓存结果供后续 plan_grasps 使用（stale 复位：这一帧就是当前真实状态）
         self._cache = _SegmentCache(
             frame=frame,
             segments=segments,
@@ -453,6 +499,13 @@ class RobotTools:
                 "score": round(float(seg.score), 3),
             }
         result["basket_floor_xyz_m"] = [round(float(v), 4) for v in basket_floor]
+        result["target_body"] = self._cache.target_body
+        result["threshold_used"] = round(float(threshold), 3)
+        if threshold < self._sam_threshold:
+            result["hint"] = ("得分低于常规阈值，可能是物体被夹爪移动或被部分遮挡；"
+                              "确认 target_body 无误后再 plan_grasps")
+        else:
+            result["hint"] = "已用当前帧重新定位物体；接下来调用 plan_grasps 生成候选"
         return result
 
     def plan_grasps(
@@ -463,6 +516,12 @@ class RobotTools:
         """基于缓存的分割结果生成并筛选抓取候选。"""
         if self._cache.frame is None or not self._cache.segments:
             return {"status": "error", "message": "必须先调用 capture_and_segment"}
+        if self._cache.stale:
+            return {
+                "status": "error",
+                "message": "缓存的分割结果已过期：物体可能已被夹爪移动",
+                "hint": "先调用 capture_and_segment 重新定位物体，再 plan_grasps",
+            }
 
         planner = self._get_planner()
         frame = self._cache.frame
@@ -506,6 +565,12 @@ class RobotTools:
 
     def execute_grasp(self, candidate_index: int = 0, target_basket: str = "basket") -> dict[str, Any]:
         """执行指定排名的抓取候选，放入指定篮子。"""
+        if self._cache.stale:
+            return {
+                "status": "error",
+                "message": "上一次的抓取已经移动了物体，旧候选已作废",
+                "hint": "先 capture_and_segment 重新定位，再 plan_grasps 生成新候选",
+            }
         if not self._cache.executable:
             return {"status": "error", "message": "没有可执行的候选，请先调用 plan_grasps"}
         if candidate_index < 0 or candidate_index >= len(self._cache.executable):
@@ -551,14 +616,23 @@ class RobotTools:
                 "object_body": object_body,
                 "grasp_point_xyz": [round(float(v), 4) for v in pose[:3, 3]],
                 "motion_stages": [m["stage"] for m in motions.get("motions", [])],
+                "hint": f"下一步必须调用 check_success(object_name=\"{object_body}\") "
+                        f"确认是否真的入篮；未确认前不要处理下一个物体，也不要给 Final Answer",
             }
         except RuntimeError as error:
             return {
                 "status": "failed",
                 "message": str(error),
                 "object_body": object_body,
-                "hint": "可调用 rewind_arm 重置手臂，然后尝试下一个候选或重新感知",
+                "hint": "先调用 check_success 确认物体当前位置，再 rewind_arm 收回手臂，"
+                        "然后必须重新 capture_and_segment + plan_grasps"
+                        "（物体可能已被夹爪推动，旧候选已作废）",
             }
+        finally:
+            # 无论成败，夹爪都可能已经推动了物体：旧帧与旧候选不能再用
+            self._cache.stale = True
+            self._cache.executable = []
+            self._cache.candidates = None
 
     def check_success(self, object_name: str = "blue_cube", basket_name: str = "") -> dict[str, Any]:
         """检查物体是否已在篮中（物理裁判，允许读 MuJoCo 真值）。

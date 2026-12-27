@@ -48,8 +48,8 @@ flowchart LR
 | `control.py` | `pick_and_place()` | 启发式预抓取、下降、闭合、抬升、转移、释放与撤离 |
 | `cli.py` | `main()`、`run()`、`_run_graspgenx()` | 参数校验、资源上下文、GraspGenX 编排、多物体序列与结果输出 |
 | `cli.py` | `evaluate_success()`、`evaluate_object_in_basket()` | 基于仿真状态的最终放置物理判定 |
-| `tools.py` | `RobotTools` 六个工具方法 | 为智能体封装清单、分割、规划、执行、裁判、回卷；内部用 `_SegmentCache` 缓存当前帧、候选与各篮子底面；可选按仿真时间录像并保存每次拍照的 RGB 与分割叠加图 |
-| `agent.py` | `LLMClient`、`agent_loop()`、`load_env_file()` | OpenAI 兼容接口客户端、ReAct 循环、步数上限控制与 `.env` 加载 |
+| `tools.py` | `RobotTools` 六个工具方法 | 为智能体封装清单、分割、规划、执行、裁判、回卷；内部用 `_SegmentCache` 缓存当前帧、候选与各篮子底面，抓取后把缓存标记为过期并拒绝继续规划；可选按仿真时间录像并保存每次拍照的 RGB 与分割叠加图 |
+| `agent.py` | `LLMClient`、`agent_loop()`、`load_env_file()` | OpenAI 兼容接口客户端、ReAct 循环、步数上限控制与 `.env` 加载；循环层强制「抓取后必须先 `check_success` 确认同一物体」，违规动作不执行工具 |
 
 ### 视觉与真值的边界
 
@@ -170,7 +170,7 @@ Panda 保留官方 7 个关节的位置执行器 `actuator1..7`，`actuator8` �
 
 - **启发式路径**：`calibration.json`、`targets.json`、`segmentation.png`、掩码 `.npy`、`perception_evaluation.json`（真值误差）、各阶段截图与 `result.json`。`evaluate_success()` 检查方块完整包围盒在篮内、方块底面与篮底高度差小于 `0.006 m`、平移速度低于 `0.03 m/s`。
 - **GraspGenX 路径**：不计算 `Coor1`，保存 `grasp_candidates.json`、`grasp_attempts.json`（重规划时另有 `_roundN` 文件）；多物体模式每个目标带 `_{body}` 后缀另存一套，并写聚合 `result.json`（含 `success`、`placed`、`left_on_table`、`objects`）。成功判定用 `evaluate_object_in_basket()`：物体中心在篮内壁范围内、相对篮底高度在 `-0.02..0.12 m`、速度低于 `0.05 m/s`（不规则物体没有可靠的轴对齐包围盒）。
-- **智能体路径**：`agent_log.json` 记录指令、每步 Thought/Action/Observation、最终 `success`，以及 `confirmed_objects` / `unconfirmed_objects` / `rejected_objects`（已确认入篮、抓过但未确认、最近一次裁判失败的物体）；加 `--record` 时额外输出 `overview.mp4`（640×480、20 fps，按仿真时间取帧）、`overview_final.png` 以及每次拍照的 `capture_NN_rgb.png` / `capture_NN_segmentation.png`。进程退出码：`run.py` 全部成功为 `0`、多物体部分成功或未达标为 `2`、异常为 `1`；`run_agent.py` 全部目标确认入篮为 `0`、否则为 `2`。
+- **智能体路径**：`agent_log.json` 记录指令、每步 Thought/Action/Observation 与该步工具执行前后的录像帧号 `frame_start` / `frame_end`（未录像时为 0）、最终 `success`，以及 `confirmed_objects` / `unconfirmed_objects` / `rejected_objects`（已确认入篮、抓过但未确认、最近一次裁判失败的物体）；加 `--record` 时额外输出 `overview.mp4`（640×480、20 fps，按仿真时间取帧）、`overview_final.png` 以及每次拍照的 `capture_NN_rgb.png` / `capture_NN_segmentation.png`。进程退出码：`run.py` 全部成功为 `0`、多物体部分成功或未达标为 `2`、异常为 `1`；`run_agent.py` 全部目标确认入篮为 `0`、否则为 `2`。`scripts/annotate_agent_video.py --log agent_log.json --video overview.mp4 --output annotated.mp4` 按帧号把每步的 Action / Thought / Observation 画到画面右侧的终端面板，文字逐行出现（`--line-interval`）并在每步结束后停顿（`--hold`），README 的演示动图即由它生成。
 - `--perception-only` 只验证感知链路、不执行机械臂动作；`--record` 在无窗口下额外输出 `overview.mp4`（640×480、20 fps），两个入口都支持。对比实验建议使用独立的 `--output` 目录并保存对应运行日志。
 
 ## 8. 运行精度与显存

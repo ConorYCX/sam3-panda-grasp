@@ -227,6 +227,7 @@ python run.py --backend sam --basket-prompt "orange box" \
 - **按需重规划**：物体被推动距离超过 `--grasp-replan-drift`（默认 6 mm）时，机械臂已回到 `home` 不会横扫物体，直接重新采集 RGB-D、重新分割与生成候选。
 - **单物体与多物体的失败处理**：单物体模式尝试次数耗尽会抛异常并以退出码 `1` 结束；多物体模式把该物体记入 `left_on_table`（感知或点云不足记 `skipped`）后继续下一个目标。
 - **多物体感知缓存**：每个目标结束后机械臂回到 `home` 消除遮挡，下一个目标拍照时相机无遮挡；篮底坐标只在首帧估计一次并缓存复用（避免篮内物体遮挡篮底）；目标分割通过 `segment(..., names=("cube",), prompts={"cube": 当前提示词})` 覆盖文本，无需重复加载模型权重。
+- **智能体工具层的缓存作废**：`RobotTools` 的 `_SegmentCache` 带 `stale` 标志：`execute_grasp` 无论成败都会作废当前帧与候选，`plan_grasps` / `execute_grasp` 遇到过期缓存直接报错要求重新 `capture_and_segment`；分割在常规阈值失败时自动降到 0.6×（下限 0.15）重试一次，并在返回值里报告实际阈值与 `target_body`。
 
 ## 6. 输出文件说明
 
