@@ -24,22 +24,6 @@ class MotionResult:
     position_error_m: float
 
 
-def _slerp_rotation(start: np.ndarray, end: np.ndarray, fraction: float) -> np.ndarray:
-    """Rotation matrix a given fraction along the shortest arc from start to end."""
-    q0, q1 = np.empty(4), np.empty(4)
-    mujoco.mju_mat2Quat(q0, np.asarray(start, dtype=float).ravel())
-    mujoco.mju_mat2Quat(q1, np.asarray(end, dtype=float).ravel())
-    if q0 @ q1 < 0:
-        q1 = -q1
-    angle = float(np.arccos(np.clip(q0 @ q1, -1., 1.)))
-    if angle < 1e-6:
-        return np.asarray(end, dtype=float)
-    q = (np.sin((1 - fraction) * angle) * q0 + np.sin(fraction * angle) * q1) / np.sin(angle)
-    out = np.empty(9)
-    mujoco.mju_quat2Mat(out, q / np.linalg.norm(q))
-    return out.reshape(3, 3)
-
-
 class PandaController:
     """Targets are expressed in link0 coordinates, in metres."""
 

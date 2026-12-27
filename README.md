@@ -207,7 +207,7 @@ bash run_gui.sh --backend sam --basket-prompt "orange box" --grasp-backend grasp
 
 ```bash
 python -I scripts/validate_positions.py --backend sam \
-  --prompt "blue cube" --basket-prompt "orange box" --checkpoint checkpoints/sam3-mirror \
+  --prompt "blue cube" --basket-prompt "orange box" \
   --cube-xyz 0.18 -0.18 0.0205 --viewer --realtime --keep-open --output outputs/single_custom_gui
 ```
 
@@ -224,7 +224,7 @@ python -I scripts/validate_positions.py --backend sam \
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 MUJOCO_GL=egl python -I -m pytest -q
 ```
 
-文本适配测试用接口替身验证提示与掩码流转、用合成 RGB-D 检查三维坐标，不能代替真实 SAM 3 权重推理；真实接触测试覆盖控制器。当前迁移的实际验证结果与限制见 [SAM 3 迁移记录](docs/sam3_migration.md)。历史性的 [SAM 1 GPU 记录](docs/gpu_validation.md)、[10 位置抓放验收](docs/optimization_20261017.md) **不作为 SAM 3 检测或抓放成功率证明**。
+文本适配测试用接口替身验证提示与掩码流转、用合成 RGB-D 检查三维坐标，不能代替真实 SAM 3 权重推理；真实接触测试覆盖控制器。
 
 ---
 

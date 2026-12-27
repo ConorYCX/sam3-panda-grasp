@@ -1,0 +1,5 @@
+# 基础颜色诊断基线依赖（对应 scripts/setup_env.sh --base-only，与 pyproject.toml 一致）
+mujoco>=3.2,<4
+numpy>=1.26,<2
+opencv-python-headless>=4.8,<4.12
+pytest>=8

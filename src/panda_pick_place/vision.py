@@ -740,15 +740,6 @@ def plan_grasp_candidates_from_segments(frame: RGBDFrame, calibration: CameraCal
                      "candidate_count": int(len(scores))})
 
 
-def plan_grasp_candidates(frame: RGBDFrame, calibration: CameraCalibration,
-                          segmenter: Segmenter, planner: GraspGenXSamplerPlanner, *,
-                          target: str = "cube") -> GraspCandidates:
-    """Run the segmenter once, then plan grasps from the target mask."""
-    segments = segmenter.segment(frame.rgb)
-    return plan_grasp_candidates_from_segments(frame, calibration, segments, planner,
-                                               target=target)
-
-
 def estimate_basket_floor(frame: RGBDFrame, calibration: CameraCalibration,
                           basket: Segmentation, plane_tolerance: float = 0.003) -> np.ndarray:
     """Basket inner-floor centre in the base frame from a basket mask.
