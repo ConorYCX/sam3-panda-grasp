@@ -107,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--basket-prompt", default="basket", help="SAM 3 text description of the destination")
     p.add_argument("--checkpoint", type=Path, help="Local native SAM 3 file or directory; otherwise auto-detect checkpoints/")
     p.add_argument("--sam-threshold", type=float, default=0.5)
+    p.add_argument("--width", type=int, default=640, help="Camera image width in pixels")
+    p.add_argument("--height", type=int, default=480, help="Camera image height in pixels")
     p.add_argument("--output", type=Path, default=ROOT / "outputs/position_validation_20261017/sweep")
     p.add_argument("--seed", type=int, default=20261017)
     p.add_argument("--random-count", type=int, default=12)
@@ -128,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--basket-prompt must not be empty")
     if not 0 < args.sam_threshold < 1:
         p.error("--sam-threshold must be strictly between 0 and 1")
+    if args.width < 1 or args.height < 1:
+        p.error("--width and --height must be positive")
     os.environ["MUJOCO_GL"] = args.gl or ("glfw" if args.viewer else os.environ.get("MUJOCO_GL", "egl"))
     import cv2
     import mujoco
@@ -181,7 +185,8 @@ def main(argv: list[str] | None = None) -> int:
             "source_sha256": {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                               for path in source_paths},
             "cube_rotation": "identity at initialization; physics free thereafter",
-            "basket_xyz": [.45, .20, 0.], "cases": selected,
+            "basket_xyz": [.45, .20, 0.], "width": args.width, "height": args.height,
+            "cases": selected,
             "success_definition": "both finger contacts at grasp/lift, cube lift >0.20 m, then original evaluate_success",
             "limitations": "finite samples in an ideal static simulation; not proof for all coordinates"}
     checkpoint = resolve_checkpoint(args.checkpoint) if args.backend == "sam" else None
@@ -200,6 +205,8 @@ def main(argv: list[str] | None = None) -> int:
         out = args.output / case["id"]
         out.mkdir(exist_ok=True)
         model = mujoco.MjModel.from_xml_path(str(ROOT / "assets/scene.xml"))
+        model.vis.global_.offwidth = max(model.vis.global_.offwidth, args.width)
+        model.vis.global_.offheight = max(model.vis.global_.offheight, args.height)
         data = mujoco.MjData(model)
         mujoco.mj_resetDataKeyframe(model, data, 0)
         adr = model.jnt_qposadr[model.joint("cube_joint").id]
@@ -213,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                 c.hold(.5)
                 result["settled_xyz"] = data.body("blue_cube").xpos.copy().tolist()
                 result["settled_rotation"] = data.body("blue_cube").xmat.copy().tolist()
-                with RGBDCamera(model, data) as camera:
+                with RGBDCamera(model, data, width=args.width, height=args.height) as camera:
                     phase = "perception"
                     frame = camera.capture()
                     cv2.imwrite(str(out / "rgb.png"), cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR))

@@ -6,11 +6,12 @@ The agent follows the Thought -> Action -> Observation cycle:
 3. The tool is executed, its result becomes the next observation
 4. Repeat until the LLM outputs a final answer or max steps is reached
 
-LLM backend: any OpenAI-compatible API (GPT-4o, Claude via proxy, local Ollama).
-Configure via environment variables:
-    AGENT_LLM_BASE_URL  (default: https://api.openai.com/v1)
-    AGENT_LLM_API_KEY   (default: empty)
-    AGENT_LLM_MODEL     (default: gpt-4o)
+LLM backend: any OpenAI-compatible API (Qwen, GPT-4o, local Ollama, ...).
+Precedence: CLI flags > AGENT_LLM_* environment variables (.env fills unset keys)
+            > the DEFAULT_LLM_* constants below.
+    AGENT_LLM_BASE_URL  (default: Aliyun Bailian workspace endpoint, see DEFAULT_LLM_BASE_URL)
+    AGENT_LLM_MODEL     (default: qwen3.8-max, see DEFAULT_LLM_MODEL)
+    AGENT_LLM_API_KEY   (default: empty, must be provided)
 """
 from __future__ import annotations
 
@@ -18,9 +19,38 @@ import json
 import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from .tools import TOOL_SCHEMAS, RobotTools
+from .tools import RobotTools
+
+
+def load_env_file(path: str | Path | None = None) -> dict[str, str]:
+    """Load ``KEY=VALUE`` lines from ``.env`` into ``os.environ`` (never overriding set vars).
+
+    Missing files are ignored. Supports blank lines, ``#`` comments, an optional
+    ``export `` prefix and surrounding single/double quotes. Returns the values
+    read from the file (not all environment variables).
+    """
+    env_path = Path(path) if path is not None else Path(__file__).resolve().parents[2] / ".env"
+    if not env_path.is_file():
+        return {}
+    loaded: dict[str, str] = {}
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+            loaded[key] = value
+    return loaded
 
 
 # ---------------------------------------------------------------------------
@@ -32,7 +62,7 @@ SYSTEM_PROMPT = """\
 在 MuJoCo 仿真桌面上完成抓取放置任务。
 
 ## 相机配置
-采用“眼在手外”（eye-to-hand）固定俰视相机，位于桌面正上方 1.35m，\
+采用“眼在手外”（eye-to-hand）固定俯视相机，位于桌面正上方 1.35m，\
 不会随机械臂移动。每次拍照都能看到全桌面。
 
 ## 可用工具（参数名必须完全一致）
@@ -43,17 +73,18 @@ SYSTEM_PROMPT = """\
 
 2. capture_and_segment(prompt, basket_prompt)
    - prompt: str — 英文描述目标物体，如 "red block"
-   - basket_prompt: str — 英文描述篮子，橙色篮子用 "orange box"，蓝色篮子用 "blue box"
+   - basket_prompt: str — 英文描述篮子，橙色篮子用 "orange box"，黑色篮子用 "black box"
 
 3. plan_grasps()
    - 无参数。基于上次分割结果生成抓取候选
 
 4. execute_grasp(candidate_index, target_basket)
    - candidate_index: int — 候选排名，从 0 开始
-   - target_basket: str — 放置目标篮子名，"basket"(橙色) 或 "basket_b"(蓝色)，默认 "basket"
+   - target_basket: str — 放置目标篮子名，"basket"(橙色) 或 "basket_b"(黑色)，默认 "basket"
 
 5. check_success(object_name)
    - object_name: str — MuJoCo body 名称，如 "object_a", "blue_cube"
+   - basket_name 可省略，省略时自动报告物体实际所在的篮子
 
 6. rewind_arm()
    - 无参数。平滑回收机械臂到安全位置
@@ -69,12 +100,16 @@ SYSTEM_PROMPT = """\
 
 ## 多物体分拣
 当用户要求把不同物体放到不同篮子时，对每个物体重复步骤 3-6，\
-在 execute_grasp 中指定不同的 target_basket。
+在 execute_grasp 中指定不同的 target_basket。已经 check_success 成功的物体不要再处理。
+
+## 结束条件
+- 任务涉及的每个目标物体都要调用一次 check_success 并得到 success=true，之后才能给 Final Answer
+- 只要有一个目标没能确认入篮，Final Answer 必须以“任务失败”开头，并说明是哪个物体
 
 ## SAM3 Prompt 规则
 - 英文，2-3 个词，"颜色 + 形状"
 - 直接用 list_scene_objects 返回的 suggested_prompt
-- 篮子: "orange box" 或 "blue box"（SAM3 对 box 这个词得分最高）
+- 篮子: "orange box" 或 "black box"（SAM3 对 box 这个词得分最高）
 
 ## 重试策略
 - 失败后 rewind_arm，尝试下一个 candidate_index
@@ -93,20 +128,18 @@ Final Answer: <结果>
 
 
 # ---------------------------------------------------------------------------
-# LLM client wrapper
+# 默认 LLM 配置（优先级最低的兜底值）
 # ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# 默认 LLM 配置（修改这里即可换模型/换平台）
-# ---------------------------------------------------------------------------
-# 默认使用阿里通义千问 DashScope 兼容接口
-# API Key 申请地址: https://ws-taaf5d3ibt69psyh.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
-# 运行前用环境变量传入：export AGENT_LLM_API_KEY=sk-xxx
-# 若用专属工作空间接口，另设：export AGENT_LLM_BASE_URL=https://.../compatible-mode/v1
+# 生效顺序：命令行 --base-url/--model/--api-key > 环境变量 AGENT_LLM_*（.env 会补入未设置的键）
+#          > 下面三个常量。只要命令行或环境变量给了值，改这里就不会生效。
+# 默认接口是阿里云百炼的专属工作空间地址（OpenAI 兼容协议），默认模型 qwen3.8-max。
+# 换平台时接口与模型名要成套替换，例如公共 DashScope：
+#   export AGENT_LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+#   export AGENT_LLM_MODEL=qwen-plus
+# 密钥不要写进代码，用 .env 或环境变量传入：AGENT_LLM_API_KEY=sk-xxx
 DEFAULT_LLM_BASE_URL = "https://ws-taaf5d3ibt69psyh.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-DEFAULT_LLM_MODEL = "qwen3.8-max"  # 可选: qwen-turbo(快/便宜), qwen-plus(均衡), qwen-max(强)
-DEFAULT_LLM_API_KEY = "" 
+DEFAULT_LLM_MODEL = "qwen3.8-max"
+DEFAULT_LLM_API_KEY = ""
 
 
 class LLMClient:
@@ -127,6 +160,7 @@ class LLMClient:
     ) -> None:
         from openai import OpenAI  # lazy import: only needed when agent is used
 
+        load_env_file()
         self.model = (
             model
             or os.environ.get("AGENT_LLM_MODEL")
@@ -143,6 +177,7 @@ class LLMClient:
                 or os.environ.get("AGENT_LLM_API_KEY")
                 or DEFAULT_LLM_API_KEY
             ),
+            timeout=120.0,
         )
 
     def chat(self, messages: list[dict[str, str]], tools: list[dict] | None = None) -> str:
@@ -290,8 +325,9 @@ def agent_loop(
     start_time = time.time()
     final_answer = ""
     success = False
-    # 物理裁判确认已入篮的物体（来自 check_success 的真实返回，不依赖 LLM 文案）
-    confirmed_objects: set[str] = set()
+    # 物理裁判状态：attempted 记录执行过抓取的物体，checked 记录每个物体最近一次裁判结果
+    attempted_objects: set[str] = set()
+    checked_objects: dict[str, bool] = {}
 
     for step_num in range(1, max_steps + 1):
         if verbose:
@@ -340,9 +376,15 @@ def agent_loop(
         if verbose:
             print(f"Observation: {json.dumps(observation, ensure_ascii=False, indent=2)}")
 
-        # 记录物理裁判确认的入篮物体（check_success 返回 success=true）
-        if tool_name == "check_success" and isinstance(observation, dict) and observation.get("success"):
-            confirmed_objects.add(str(observation.get("object_name", "?")))
+        # 记录抓过的物体与每个物体最近一次裁判结果（只认物理返回，不看 LLM 文案）
+        if tool_name == "execute_grasp" and isinstance(observation, dict):
+            body = observation.get("object_body")
+            if body:
+                attempted_objects.add(str(body))
+        if (tool_name == "check_success" and isinstance(observation, dict)
+                and "success" in observation):
+            checked_objects[str(observation.get("object_name", "?"))] = bool(
+                observation["success"])
 
         steps.append(AgentStep(step_num, thought, action, observation, time.time()))
 
@@ -356,18 +398,22 @@ def agent_loop(
     else:
         final_answer = f"达到最大步数 {max_steps}，任务未完成"
 
-    # 成功判定：以物理裁判为主（至少一个物体被 check_success 确认入篮）。
-    # 文案只看“开头结论”是否声明失败——LLM 通常先给总体结论（任务完成/任务失败），
-    # 中间“经历N次失败后成功”这类重试描述不应否决物理已确认的结果。
+    # 成功判定：抓过的每个物体都要被裁判确认入篮，且没有任何物体最近一次裁判为失败。
+    # 文案只用来识别 LLM 自己声明的失败，避免“经历N次失败后成功”这类重试描述否决物理结果。
+    confirmed_objects = {name for name, ok in checked_objects.items() if ok}
+    unconfirmed_objects = sorted(attempted_objects - confirmed_objects)
+    rejected_objects = sorted(name for name, ok in checked_objects.items() if not ok)
     answer_head = final_answer.strip()[:12]
     declared_failure = answer_head.startswith(
         ("任务失败", "失败", "无法", "未能", "未完成", "很抱歉", "抱歉"))
-    success = bool(confirmed_objects) and not declared_failure
+    success = (bool(attempted_objects) and not unconfirmed_objects
+               and not rejected_objects and not declared_failure)
 
     total_time = time.time() - start_time
     if verbose:
         print(f"\n{'='*60}")
         print(f"Agent 结束 | 成功: {success} | 已入篮: {sorted(confirmed_objects)} "
+              f"| 未确认: {unconfirmed_objects} | 裁判失败: {rejected_objects} "
               f"| 耗时: {total_time:.1f}s | 步数: {len(steps)}")
         print(f"{'='*60}")
 
@@ -375,6 +421,8 @@ def agent_loop(
         "success": success,
         "final_answer": final_answer,
         "confirmed_objects": sorted(confirmed_objects),
+        "unconfirmed_objects": unconfirmed_objects,
+        "rejected_objects": rejected_objects,
         "total_time_s": round(total_time, 2),
         "num_steps": len(steps),
         "steps": [

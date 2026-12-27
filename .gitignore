@@ -6,6 +6,9 @@ __pycache__/
 build/
 dist/
 .pytest_cache/
+pytest-of-conor/
+.torchinductor_cache/
+torchinductor_*/
 .mypy_cache/
 .ruff_cache/
 .venv/
@@ -20,12 +23,15 @@ checkpoints/
 *.onnx
 *.ckpt
 
-# ---- GraspGenX 权重与夹爪资产（按需下载）----
+# ---- GraspGenX 纯源码随仓库分发（Apache-2.0，见 docs/graspgenx_grasping.md）----
+# 模型权重与夹爪描述包（ext/，含超过 GitHub 100MB 上限的大文件）与官方 LFS 演示素材（assets/）
+# 需要时运行 scripts/download_graspgenx_assets.py，或按 docs/graspgenx_grasping.md 自行下载
+/GraspGenX/ext/
+/GraspGenX/assets/
 grasp_checkpoints/
 grasp_assets/
 
 # ---- 本地依赖 wheel 缓存（二进制，不入库）----
-dependence/wheels/
 *.whl
 
 # ---- 运行产物（每次运行重新生成，含 npy/png/mp4，可达数百 MB）----

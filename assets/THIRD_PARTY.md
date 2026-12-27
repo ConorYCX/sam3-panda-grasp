@@ -11,12 +11,12 @@
 `panda_scene.xml` 由 `../scripts/download_assets.py` 从原件生成，仅做以下改动：
 
 - 调整网格相对路径，让顶层 `scene.xml` 能加载。
-- 删除原机器人独立场景的关键帧，在 `scene.xml` 中为新增方块自由关节定义完整关键帧。
+- 删除原机器人独立场景的关键帧，在 `scene.xml` 中为机械臂与全部自由物体定义完整 `home` 关键帧。
 - 在 `hand` 上增加 `tcp` site，局部位置 `(0, 0, 0.1034)` 米；这是指腹附近的夹持中心。
 - 给两侧指腹碰撞体命名并设置摩擦参数，以支持接触抓取。
 
 关节、惯性、视觉/碰撞网格、夹爪联动约束及原厂模型的位置控制执行器保持上游定义。
-`scene.xml` 中的桌子、蓝方块、五面橙色容器和相机由本项目创建，没有复制教程的场景资产。
+`scene.xml` 中的桌子、蓝方块等五个自由物体、五面橙色容器与黑色容器（`basket_b`）以及相机由本项目创建，没有复制教程的场景资产。自定义网格与尺寸、提示词说明见 `meshes/` 和 `meshes/objects_meta.json`。
 用户提供的 [lerobot-mujoco-tutorial](https://github.com/jeongeun980906/lerobot-mujoco-tutorial)
 作为任务背景参考；本场景直接使用官方 Panda 模型，不依赖教程仓库。
 

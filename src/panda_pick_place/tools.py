@@ -3,29 +3,21 @@
 Each tool method returns a JSON-serializable dict so the agent can reason about
 results without touching NumPy arrays or MuJoCo internals directly.
 
-Design principle: this module NEVER modifies the existing pipeline files. It only
-imports and calls them, holding a live simulation context equivalent to what
-cli.run() sets up internally.
+It reuses the pipeline's vision and control functions inside a live simulation
+context equivalent to what cli.run() sets up internally.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
-import os
 
-from .camera import RGBDCamera, CameraCalibration, RGBDFrame
-from .control import (
-    DOWNWARD, TRANSFER_Z,
-    PandaController,
-    grasp_and_place_with_pose,
-    over_basket,
-    rewind_arm,
-    transfer_reachable,
-    valid_grasp_pose,
-)
+from .camera import RGBDCamera, RGBDFrame
+from .control import DOWNWARD, PandaController, grasp_and_place_with_pose, rewind_arm
 from .vision import (
     GraspCandidates,
     GraspGenXSamplerPlanner,
@@ -33,149 +25,15 @@ from .vision import (
     Segmentation,
     build_segmenter,
     estimate_basket_floor,
-    grasp_pinch,
     plan_grasp_candidates_from_segments,
     segmentation_overlay,
-    verticalize_grasp,
+    select_executable_grasps,
 )
 
 
 # ---------------------------------------------------------------------------
-# Tool schemas: these are what the LLM sees in its system prompt.
-# Each schema follows the OpenAI function-calling JSON format.
-# ---------------------------------------------------------------------------
-
-TOOL_SCHEMAS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "list_scene_objects",
-            "description": (
-                "列出场景中所有可抓取物体的清单（相当于人类告诉你桌上有什么）："
-                "名称、颜色、形状、尺寸和建议的 SAM3 提示词。不含位置——"
-                "物体在哪里、怎么夹，需要你调用 capture_and_segment 用相机自己确认。"
-            ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "capture_and_segment",
-            "description": (
-                "用摄像头拍摄一帧 RGB-D 图像，然后用 SAM3 按给定文本 prompt 分割目标物体和篮子。"
-                "返回每个分割区域的像素数、bbox 和置信度。这是感知的第一步。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "prompt": {
-                        "type": "string",
-                        "description": "SAM3 文本提示，描述要抓取的物体，如 'red object' 或 'blue cube'",
-                    },
-                    "basket_prompt": {
-                        "type": "string",
-                        "description": "篮子的文本提示（默认 'orange basket'，场景中的篮子是橙色方形容器）",
-                        "default": "orange basket",
-                    },
-                },
-                "required": ["prompt"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "plan_grasps",
-            "description": (
-                "基于上一步的分割结果，用 GraspGenX 生成抓取候选位姿，再经物理可行性漏斗筛选。"
-                "返回可执行候选的数量、排名和每个候选的摘要信息。"
-                "必须先调用 capture_and_segment 才能使用此工具。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "min_downward": {
-                        "type": "number",
-                        "description": "接近轴最小向下分量（默认 0.60）",
-                        "default": 0.60,
-                    },
-                    "max_lateral": {
-                        "type": "number",
-                        "description": "最大横向偏心距离（默认 0.010 m）",
-                        "default": 0.010,
-                    },
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "execute_grasp",
-            "description": (
-                "执行指定序号的抓取候选：机械臂移动到物体上方、下降、夹取、提起、转移到篮子上方、释放。"
-                "成功返回放置信息；失败返回错误原因。"
-                "必须先调用 plan_grasps 获得候选列表。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "candidate_index": {
-                        "type": "integer",
-                        "description": "要执行的候选序号（0 = 最优）",
-                    },
-                    "target_basket": {
-                        "type": "string",
-                        "description": "放置目标篮子: 'basket'(橙色,默认) 或 'basket_b'(蓝色)",
-                        "default": "basket",
-                    },
-                },
-                "required": ["candidate_index"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "check_success",
-            "description": (
-                "检查指定物体是否已成功放入指定篮子中（在篮内 XY 范围、高度合理、速度近零）。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "object_name": {
-                        "type": "string",
-                        "description": "MuJoCo body 名称，如 'object_a' 或 'blue_cube'",
-                    },
-                    "basket_name": {
-                        "type": "string",
-                        "description": "目标篮子: 'basket'(橙色) 或 'basket_b'(蓝色)，默认 'basket'",
-                        "default": "basket",
-                    },
-                },
-                "required": ["object_name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "rewind_arm",
-            "description": (
-                "将机械臂回收到初始安全位置（keyframe），张开夹爪。"
-                "抓取失败后使用此工具重置手臂状态再重试。不会移动桌上的物体。"
-            ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-]
-
-
-# ---------------------------------------------------------------------------
-# Helper functions for visual description
+# Appearance helpers: turn MuJoCo body metadata into the list_scene_objects
+# inventory the agent reasons over.
 # ---------------------------------------------------------------------------
 
 _COLOR_MAP = [
@@ -214,14 +72,15 @@ def _mesh_name_to_shape(mesh_name: str) -> str:
     return mapping.get(mesh_name, mesh_name.replace("_mesh", "").replace("_", " "))
 
 
-# SAM3 understands simple visual words better than technical geometry terms.
+# 提示词映射依据（960x720 分辨率下的实测得分）：圆柱用 "object" 得分最高；棱柱/棱台
+# 用具体形状名比笼统的 "block" 更稳（如 purple block 低于 0.5，而 purple triangular prism 约 0.76）。
 _SAM3_PROMPT_MAP = {
     "box": "cube",
     "cylinder": "object",
     "sphere": "ball",
-    "hexagonal prism": "block",
-    "square frustum": "block",
-    "triangular prism": "block",
+    "hexagonal prism": "hexagonal prism",
+    "square frustum": "frustum",
+    "triangular prism": "triangular prism",
     "truncated pyramid": "cone",
     "mesh": "object",
 }
@@ -268,7 +127,7 @@ class RobotTools:
         backend: str = "sam",
         checkpoint: Path | None = None,
         device: str = "cuda",
-        sam_threshold: float = 0.15,
+        sam_threshold: float = 0.30,
         width: int = 640,
         height: int = 480,
         grasp_checkpoint: Path | None = None,
@@ -277,6 +136,8 @@ class RobotTools:
         grasp_num_grasps: int = 100,
         grasp_topk: int = 100,
         viewer: bool = False,
+        realtime: bool = False,
+        record: Path | None = None,
     ) -> None:
         import mujoco
 
@@ -318,6 +179,28 @@ class RobotTools:
         # --- 相机 ---
         self.camera = RGBDCamera(self.model, self.data, width=width, height=height)
 
+        # --- 录像与实时节拍（on_step 每步回调，状态必须先于控制器就绪）---
+        self._realtime = realtime
+        self._wall_origin, self._sim_origin = time.monotonic(), self.data.time
+        self._video = None
+        self._overview = None
+        self._record_dir: Path | None = None
+        self._next_frame = 0.0
+        self._capture_index = 0
+        if record is not None:
+            import cv2
+
+            self._cv2 = cv2
+            record = Path(record)
+            record.parent.mkdir(parents=True, exist_ok=True)
+            self._video = cv2.VideoWriter(str(record), cv2.VideoWriter_fourcc(*"mp4v"),
+                                          20, (640, 480))
+            if not self._video.isOpened():
+                raise RuntimeError(f"OpenCV cannot open the mp4v video writer: {record}")
+            # 先确认能写视频再申请离屏 GL 上下文，失败时不留下没人回收的 Renderer。
+            self._overview = mujoco.Renderer(self.model, height=480, width=640)
+            self._record_dir = record.parent
+
         # --- 控制器 ---
         self.controller = PandaController(self.model, self.data, on_step=self._on_step)
         self.controller.hold(0.5)  # settle
@@ -350,13 +233,38 @@ class RobotTools:
     # ------------------------------------------------------------------
 
     def _on_step(self) -> None:
-        """Sync viewer at ~30fps based on simulation time (not every physics step)."""
-        if self._viewer is not None:
-            if not self._viewer.is_running():
-                return  # viewer window was closed by user
-            if self.data.time >= self._viewer_next_sync:
-                self._viewer.sync()
-                self._viewer_next_sync = self.data.time + 1.0 / 30.0
+        """One physics step: viewer sync, video frame and optional real-time pacing."""
+        if (self._viewer is not None and self._viewer.is_running()
+                and self.data.time >= self._viewer_next_sync):
+            self._viewer.sync()
+            self._viewer_next_sync = self.data.time + 1.0 / 30.0
+        if self._video is not None and self.data.time >= self._next_frame:
+            self._video.write(self._cv2.cvtColor(self._render_overview(), self._cv2.COLOR_RGB2BGR))
+            self._next_frame += 0.05
+        if self._realtime:
+            remaining = self._wall_origin + (self.data.time - self._sim_origin) - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, 0.02))
+            elif remaining < -0.25:
+                # Segmentation and LLM calls do not advance simulated time, so a
+                # gap this large is idle time rather than lag: re-anchor instead
+                # of letting the arm fast-forward to catch up with the wall clock.
+                self._wall_origin, self._sim_origin = time.monotonic(), self.data.time
+
+    def _render_overview(self) -> np.ndarray:
+        """Third-person overview frame, the same camera the fixed pipeline records."""
+        self._overview.update_scene(self.data, camera="overview")
+        return self._overview.render().copy()
+
+    def _write_capture(self, rgb: np.ndarray, segments: dict[str, Segmentation]) -> None:
+        """Keep every perception round as an RGB image plus its mask overlay."""
+        cv2 = self._cv2
+        stem = f"capture_{self._capture_index:02d}"
+        cv2.imwrite(str(self._record_dir / f"{stem}_rgb.png"),
+                    cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        overlay = segmentation_overlay(rgb, segments)
+        cv2.imwrite(str(self._record_dir / f"{stem}_segmentation.png"),
+                    cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR))
 
     def _resolve_target_body(self, segment, frame) -> str:
         """Match segmented mask centroid to the nearest MuJoCo free body by pixel distance."""
@@ -532,6 +440,10 @@ class RobotTools:
             target_body=self._resolve_target_body(segments["cube"], frame),
         )
 
+        if self._record_dir is not None:
+            self._capture_index += 1
+            self._write_capture(frame.rgb, segments)
+
         # 构建返回值
         result: dict[str, Any] = {"status": "ok", "prompt": prompt}
         for name, seg in segments.items():
@@ -558,48 +470,16 @@ class RobotTools:
         segments = self._cache.segments
         basket_floor = self._cache.basket_floor
 
-        # 生成原始候选
         candidates = plan_grasp_candidates_from_segments(
             frame, calibration, segments, planner, target="cube"
         )
         self._cache.candidates = candidates
 
-        # 物理可行性漏斗筛选（复用 cli.py 中的逻辑）
-        executable = []
-        for index, pose in enumerate(candidates.poses_base_tcp):
-            vertical = verticalize_grasp(pose)
-            if vertical is None:
-                continue
-            pinch = grasp_pinch(candidates.points_base, vertical, max_lateral=max_lateral)
-            if pinch is None:
-                continue
-            shifted = vertical.copy()
-            shifted[:3, 3] += pinch["shift_m"] * vertical[:3, 1]
-            # 排除落在篮口附近的候选
-            if np.linalg.norm(shifted[:2, 3] - np.asarray(basket_floor)[:2]) < 0.12:
-                continue
-            if not valid_grasp_pose(self.controller, shifted, min_downward=min_downward):
-                continue
-            if not transfer_reachable(self.controller, shifted,
-                                      np.asarray(basket_floor)[:2], TRANSFER_Z):
-                continue
-            executable.append((index, shifted, pinch))
-
+        # 与固定流水线共用同一个候选漏斗：竖直化 → 两侧夹到料 → 避开篮口 → IK → 转运可达
+        executable, stats = select_executable_grasps(
+            candidates, basket_floor, self.controller,
+            min_downward=min_downward, max_lateral=max_lateral)
         self._cache.executable = executable
-
-        # 按经验排序键排列
-        if executable:
-            observed_low = float(candidates.points_base[:, 2].min())
-            observed_high = float(candidates.points_base[:, 2].max())
-            body = max(observed_high - observed_low, 1e-3)
-            mid_low, mid_high = observed_low + 0.25 * body, observed_low + 0.75 * body
-            executable.sort(key=lambda item: (
-                round(item[2]["lat_m"], 3),
-                not (mid_low <= item[1][2, 3] <= mid_high),
-                -round(item[2]["width_m"], 3),
-                round(item[2]["penalty"], 2),
-            ))
-            self._cache.executable = executable
 
         # 构建摘要返回
         summaries = []
@@ -615,8 +495,11 @@ class RobotTools:
 
         return {
             "status": "ok",
-            "total_raw_candidates": len(candidates.scores),
+            "total_raw_candidates": stats["total"],
             "executable_count": len(executable),
+            "rejected": {"no_usable_yaw": stats["total"] - stats["verticalized"],
+                         "over_basket_rim": stats["over_rim"],
+                         "cannot_hold_yaw_over_basket": stats["blocked"]},
             "top_candidates": summaries,
             "hint": "用 execute_grasp(candidate_index=rank) 执行排名靠前的候选",
         }
@@ -635,7 +518,7 @@ class RobotTools:
         orig_idx, pose, pinch = self._cache.executable[candidate_index]
 
         # 解析目标篮子的放置位置（来自 SAM3 视觉估计，不读 MuJoCo 真值）
-        _BASKET_PROMPTS = {"basket": "orange box", "basket_b": "blue box"}
+        _BASKET_PROMPTS = {"basket": "orange box", "basket_b": "black box"}
         if target_basket not in _BASKET_PROMPTS:
             return {"status": "error", "message": f"篮子 '{target_basket}' 不存在，可用: 'basket', 'basket_b'"}
         prompt_key = _BASKET_PROMPTS[target_basket]
@@ -654,16 +537,18 @@ class RobotTools:
                     "message": f"篮子 '{target_basket}' 尚未经 SAM3 定位，请先调用 capture_and_segment"}
 
         self.controller.results.clear()
+        object_body = self._cache.target_body or "blue_cube"
         try:
             motions = grasp_and_place_with_pose(
                 self.controller, pose, basket_floor,
-                object_body=self._cache.target_body or "blue_cube",
+                object_body=object_body,
                 on_stage=None,
-                speed_scale=0.6,  # 慢速执行，确保稳定
+                speed_scale=1.0,  # 与固定流水线相同的正常速度
             )
             return {
                 "status": "success",
                 "message": "抓取并放置完成",
+                "object_body": object_body,
                 "grasp_point_xyz": [round(float(v), 4) for v in pose[:3, 3]],
                 "motion_stages": [m["stage"] for m in motions.get("motions", [])],
             }
@@ -671,6 +556,7 @@ class RobotTools:
             return {
                 "status": "failed",
                 "message": str(error),
+                "object_body": object_body,
                 "hint": "可调用 rewind_arm 重置手臂，然后尝试下一个候选或重新感知",
             }
 
@@ -678,7 +564,7 @@ class RobotTools:
         """检查物体是否已在篮中（物理裁判，允许读 MuJoCo 真值）。
 
         basket_name 留空时自动检查所有篮子并报告物体实际所在的那个，避免
-        LLM 漏传 basket_name 时默认查错篮子导致假阴性（物体明明在蓝篮却
+        LLM 漏传 basket_name 时默认查错篮子导致假阴性（物体明明在目标篮却
         因查橙篮而被判失败）。显式传入则只查该篮。
         """
         try:
@@ -779,7 +665,17 @@ class RobotTools:
     # ------------------------------------------------------------------
 
     def close(self) -> None:
-        """Release simulation resources."""
+        """Release simulation resources, flushing the recording first."""
+        if self._video is not None:
+            if self._record_dir is not None:
+                self._cv2.imwrite(str(self._record_dir / "overview_final.png"),
+                                  self._cv2.cvtColor(self._render_overview(),
+                                                     self._cv2.COLOR_RGB2BGR))
+            self._video.release()
+            self._video = None
+        if self._overview is not None:
+            self._overview.close()
+            self._overview = None
         self.camera.close()
         if self._viewer is not None:
             self._viewer.close()

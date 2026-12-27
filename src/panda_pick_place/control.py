@@ -99,9 +99,9 @@ class PandaController:
                                        self.limits[:, 0] + .002, self.limits[:, 1] - .002)
         # Accept a pose the solver has effectively reached. The pad clearance is
         # 3.5 mm, so 2 mm and 12 mrad are far below what the gripper can resolve
-        # (12 mrad tilts the tcp by 0.7 deg). Demanding the last 0.001 rad made
-        # the solver reject reachable waypoints: measured 0.0000 m position error
-        # with 0.0030-0.0071 rad orientation error after the full 350 iterations,
+        # (12 mrad tilts the tcp by 0.7 deg). Tightening the angular bound to
+        # 0.001 rad would reject reachable waypoints that still carry 0.0030-0.0071 rad
+        # residual orientation error after the full 350 iterations,
         # at the start of the way down into the basket. Genuinely unreachable
         # poses land an order of magnitude higher (0.09 rad for a candidate yaw
         # the wrist cannot hold over the basket), so 12 mrad still separates them.
@@ -413,10 +413,9 @@ def grasp_and_place_with_pose(controller: PandaController, pose_base_tcp: np.nda
     c.move(pre_grasp, 2.0 / speed_scale, "approach", rotation=rotation)
     c.move(position, 2.0 / speed_scale, "descend", rotation=rotation)
     # Sweep the jaws shut instead of driving them to full closure in one step.
-    # ``close`` snaps to the 100 N servo limit, which ejects an irregular convex
-    # body before the arm has even lifted it (that is why the heuristic path uses
-    # the swept version too). This presses to full closure only once both pads
-    # have found the body.
+    # ``close`` snaps to the 100 N servo limit, which can eject an irregular convex
+    # body before the arm lifts it (the heuristic path also sweeps the jaws closed).
+    # This presses to full closure only once both pads have found the body.
     contacts = c.close_until_contact(object_body=object_body)
     if len(contacts) != 2:
         raise RuntimeError(f"Grasp failed: expected both finger contacts, got {contacts}")
@@ -461,3 +460,54 @@ def grasp_and_place_with_pose(controller: PandaController, pose_base_tcp: np.nda
     return {"grasp_tcp_base": position.tolist(), "grasp_rotation": rotation.tolist(),
             "grasp_contacts": contacts, "release_tcp_base": release.tolist(),
             "motions": [vars(result) for result in c.results]}
+
+
+def return_home(controller: PandaController, keyframe: int = 0,
+                clearance_z: float = TRANSFER_Z, duration: float = 2.0,
+                on_stage: Callable[[str], None] | None = None) -> None:
+    """Open the jaws, lift straight up, then travel back to the keyframe home pose.
+
+    ``rewind_arm`` teleports the arm joints, which reads as the arm snapping back
+    to its start pose within a single frame. This walks the same route in
+    simulated time instead: the jaws open first so nothing stays gripped, the tcp
+    rises straight up so the hand leaves the body or the basket rim without
+    sweeping sideways, and only then does it cross the table to the home pose.
+    Free joints are never reset, exactly as in ``rewind_arm``; the arm itself
+    only moves through the physics step, so a body it brushes past is pushed
+    rather than teleported.
+
+    A segment the arm cannot reach falls back to ``rewind_arm``, so a run never
+    dies on the way home. ``on_stage`` is called once with ``"home"`` when the
+    arm is back, which is what the pipeline screenshots.
+    """
+    c = controller
+    model, data = c.model, c.data
+    key_qpos = np.asarray(model.key_qpos[keyframe], dtype=float)
+    # Home tcp pose in the link0 frame, from forward kinematics on the scratch IK
+    # data so the live simulation state stays untouched.
+    scratch = c.ik_data
+    scratch.qpos[:] = data.qpos
+    scratch.qpos[c.qadr] = key_qpos[c.qadr]
+    mujoco.mj_forward(model, scratch)
+    base_r = scratch.xmat[c.base].reshape(3, 3)
+    home_position = base_r.T @ (scratch.site_xpos[c.tcp] - scratch.xpos[c.base])
+    home_rotation = base_r.T @ scratch.site_xmat[c.tcp].reshape(3, 3)
+
+    if float(data.ctrl[c.gripper]) < 255.:
+        c.open()
+    current = c.tcp_position()
+    if float(np.linalg.norm(current - home_position)) > .01:
+        lift = current.copy()
+        lift[2] = max(float(current[2]) + .04, clearance_z)
+        try:
+            c.move(lift, .6 * duration, "lift_clear", rotation=c.tcp_rotation())
+        except RuntimeError as error:
+            print(f"[return_home] lift skipped ({error})", flush=True)
+        try:
+            c.move(home_position, duration, "return_home", rotation=home_rotation)
+        except RuntimeError as error:
+            print(f"[return_home] smooth return failed ({error}); rewinding the arm",
+                  flush=True)
+            rewind_arm(c, keyframe)
+    if on_stage:
+        on_stage("home")

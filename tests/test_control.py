@@ -7,7 +7,7 @@ import pytest
 
 from panda_pick_place.cli import evaluate_success, grasp_sequence_targets
 from panda_pick_place.control import (DOWNWARD, PandaController, pick_and_place,
-                                      transfer_reachable)
+                                      return_home, transfer_reachable)
 
 
 SCENE = Path(__file__).resolve().parents[1] / "assets/scene.xml"
@@ -70,6 +70,30 @@ def test_transfer_reachable_starts_from_the_grasp_solution():
     assert transfer_reachable(controller, pose, np.array([.45, .20]))
     assert not transfer_reachable(controller, pose, np.array([3., .20]))
     np.testing.assert_array_equal(data.qpos, qpos)
+
+
+def test_return_home_lifts_first_and_leaves_props_alone():
+    """The arm walks back to the keyframe pose in simulated time, props untouched."""
+    model = mujoco.MjModel.from_xml_path(str(SCENE))
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, 0)
+    mujoco.mj_forward(model, data)
+    controller = PandaController(model, data)
+    home = controller.tcp_position().copy()
+    controller.move(np.array([.45, .20, .22]), 1.0, "transfer")
+    cube_qpos = model.jnt_qposadr[model.joint("cube_joint").id]
+    prop_before = data.qpos[cube_qpos:cube_qpos + 7].copy()
+    controller.results.clear()
+    started = data.time
+
+    return_home(controller)
+
+    stages = [result.stage for result in controller.results]
+    assert stages == ["lift_clear", "return_home"]
+    assert controller.results[0].target[2] > .22  # 先向上，再横移回起点
+    assert np.linalg.norm(controller.tcp_position() - home) < .02
+    assert data.time - started > 1.5
+    np.testing.assert_allclose(data.qpos[cube_qpos:cube_qpos + 7], prop_before, atol=1e-9)
 
 
 def test_unreachable_ik_does_not_change_live_state():

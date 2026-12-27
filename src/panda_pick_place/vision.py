@@ -107,9 +107,8 @@ def color_prompts(rgb: np.ndarray) -> dict[str, np.ndarray]:
         raise ValueError("Expected an H x W x 3 uint8 RGB image")
     red, green, blue = np.moveaxis(image.astype(np.float32), -1, 0)
     # cube_blue 材质 (0.025,0.12,0.9) 是纯饱和蓝（红通道极低，blue/red≈38）；
-    # 场景新增的 basket_blue (0.15,0.35,0.85) 是偏灰的钢蓝（红通道高 6 倍，blue/red≈5.7）。
-    # 用强红门限 blue>9*red 把两者分开，避免蓝篮子污染 cube 掩码后
-    # _largest_component 选中更大的蓝篮子而非小蓝方块（会导致启发式抓取抓空）。
+    # 强门限 blue>9*red 保证 cube 掩码只包含高纯度蓝色区域，
+    # 避免环境杂色或钢蓝物体混入后 _largest_component 选错连通域。
     cube = (blue > 60) & (blue > 9.0 * red) & (blue > 2.2 * green)
     basket = (red > 70) & (red > 1.25 * green) & (green > 1.20 * blue)
     prompts = {}
@@ -369,53 +368,25 @@ def locate_targets(frame: RGBDFrame, calibration: CameraCalibration,
     if len(upper_points) < max(16, 0.10 * len(points)):
         raise PerceptionError("Cube upper face is not a stable horizontal plane")
     coor1 = np.median(upper_points, axis=0)
-    basket_mask = segments["basket"].mask
-    basket_valid = basket_mask & np.isfinite(frame.depth) & (frame.depth > 0)
-    basket_rows, basket_columns = np.nonzero(basket_valid)
-    if len(basket_rows) < 24:
-        raise PerceptionError("Basket mask has too few valid depth samples")
-    basket_points = calibration.backproject(np.column_stack((basket_columns, basket_rows)),
-                                            frame.depth[basket_rows, basket_columns])
-    rim_height = float(np.quantile(basket_points[:, 2], .95))
-    rim_points = basket_points[np.abs(basket_points[:, 2] - rim_height) <= plane_tolerance]
-    if len(rim_points) < 16:
-        raise PerceptionError("Cannot resolve the basket's horizontal rim")
-    # A box's image center at rim height and its floor image center differ under
-    # perspective. Obtain horizontal center from the rim's *3-D* extent first.
-    rim_bounds = np.quantile(rim_points[:, :2], [.005, .995], axis=0)
-    basket_xy = rim_bounds.mean(axis=0)
-    x0, y0, x1, y1 = segments["basket"].bbox
-    center_uv = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
-    radius = max(2, int(min(x1 - x0 + 1, y1 - y0 + 1) * 0.10))
-    u, v = np.rint(center_uv).astype(int)
-    patch = frame.depth[max(0, v - radius):min(calibration.height, v + radius + 1),
-                        max(0, u - radius):min(calibration.width, u + radius + 1)]
-    floor_depths = patch[np.isfinite(patch) & (patch > 0)]
-    if floor_depths.size < 9:
-        raise PerceptionError("Basket center patch has too few valid depth samples")
-    floor_depth = float(np.median(floor_depths))
-    depth_spread = float(np.quantile(floor_depths, .9) - np.quantile(floor_depths, .1))
-    if depth_spread > 2 * plane_tolerance:
-        raise PerceptionError("Basket center is occluded or its floor is not a stable plane")
-    floor_height = float(calibration.backproject(center_uv, floor_depth)[2])
-    if rim_height - floor_height <= 2 * plane_tolerance:
-        raise PerceptionError("Basket center patch does not resolve an inside floor below its rim")
-    coor2 = np.array([basket_xy[0], basket_xy[1], floor_height])
-    floor_center_uv, _ = calibration.project(coor2)
+    coor2, basket_diagnostics = _basket_floor(frame, calibration, segments["basket"], plane_tolerance)
     diagnostics = {"cube_top_plane_pixels": len(upper_points),
                    "cube_top_plane_z_std_m": float(upper_points[:, 2].std()),
-                   "basket_center_uv": floor_center_uv.tolist(), "basket_floor_depth_m": floor_depth,
-                   "basket_rim_height_m": rim_height, "basket_rim_plane_pixels": len(rim_points),
-                   "basket_floor_depth_spread_m": depth_spread,
-                   "basket_floor_patch_radius_pixels": radius}
+                   **basket_diagnostics}
     return TargetCoordinates(coor1, coor2, segments, diagnostics)
 
 
 def segmentation_overlay(rgb: np.ndarray, segments: dict[str, Segmentation]) -> np.ndarray:
-    """Create a labeled-in-color RGB mask overlay without modifying the input."""
+    """Create a labeled-in-color RGB mask overlay without modifying the input.
+
+    Roles that are absent from ``segments`` are skipped, so a caller that only
+    re-segmented the body (the basket mask is cached elsewhere) can still draw
+    an overlay.
+    """
     output = rgb.copy()
     for name, color in (("cube", np.array([0, 255, 255])), ("basket", np.array([255, 0, 255]))):
-        segment = segments[name]
+        segment = segments.get(name)
+        if segment is None:
+            continue
         output[segment.mask] = (0.55 * output[segment.mask] + 0.45 * color).astype(np.uint8)
         x0, y0, x1, y1 = segment.bbox
         output[y0:y1 + 1, [x0, x1]] = color
@@ -428,11 +399,10 @@ def segmentation_overlay(rgb: np.ndarray, segments: dict[str, Segmentation]) -> 
 
 
 # ---------------------------------------------------------------------------
-# GraspGenX integration (additive).
+# GraspGenX integration.
 #
-# Everything above this line is the original SAM 3 -> locate_targets heuristic
-# pipeline and is intentionally left untouched. The default grasp backend stays
-# "heuristic"; the code below only runs when the caller opts into GraspGenX.
+# The default grasp backend is "heuristic"; the code below runs when the caller
+# selects --grasp-backend graspgenx or uses the GraspGenX planning tools.
 # ---------------------------------------------------------------------------
 
 
@@ -625,11 +595,13 @@ class GraspGenXSamplerPlanner:
     GraspGenX/Torch to be installed and the SAM 3 heuristic path keeps working.
     """
 
-    DEFAULT_CHECKPOINTS = "/home/conor/GraspGenX-main/ext/graspgenx_checkpoints/release"
+    DEFAULT_CHECKPOINTS = str(
+        Path(__file__).resolve().parents[2] / "GraspGenX/ext/graspgenx_checkpoints/release")
     # Root that directly contains x_grippers/ (GraspGenX keeps the downloaded
     # gripper descriptions inside a nested `gripper_descriptions/` package dir).
-    DEFAULT_ASSETS = ("/home/conor/GraspGenX-main/ext/gripper_descriptions/"
-                      "gripper_descriptions/assets")
+    DEFAULT_ASSETS = str(
+        Path(__file__).resolve().parents[2]
+        / "GraspGenX/ext/gripper_descriptions/gripper_descriptions/assets")
 
     def __init__(self, *, checkpoints: str | Path | None = None,
                  assets_dir: str | Path | None = None, gripper: str = "franka_panda",
@@ -691,9 +663,7 @@ class GraspGenXSamplerPlanner:
                 return str(candidate)
         except Exception:
             pass
-        if Path(cls.DEFAULT_ASSETS).is_dir():
-            return cls.DEFAULT_ASSETS
-        return "/home/conor/GraspGenX-main/assets"
+        return cls.DEFAULT_ASSETS
 
     def plan(self, points_base: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(poses_base_tcp (M,4,4), scores (M,))`` sorted by score."""
@@ -740,12 +710,87 @@ def plan_grasp_candidates_from_segments(frame: RGBDFrame, calibration: CameraCal
                      "candidate_count": int(len(scores))})
 
 
+def select_executable_grasps(candidates: GraspCandidates, basket_floor: np.ndarray, controller, *,
+                             min_downward: float = .60, max_closing_vertical: float = .75,
+                             max_lateral: float = .010, verticalize: bool = True,
+                             ) -> tuple[list[tuple[int, np.ndarray, dict]], dict[str, float]]:
+    """Reduce GraspGenX candidates to the ones a tabletop parallel jaw can execute.
+
+    Every candidate passes the same funnel, cheapest test first: verticalise the
+    approach, check that the jaws would pinch observed material, keep clear of
+    the basket footprint, solve IK at the pick, then solve the basket waypoint
+    chained off that solution. ``stats`` counts where candidates were lost, so a
+    run that ends with nothing executable can say why.
+
+    Survivors are ranked by centring error, then by whether the grasp sits in the
+    middle band of the body, then by chord width. The pads are only 17 mm wide,
+    so an off-centre tcp leaves the body under one pad and the jaws close on air;
+    that outweighs the discriminator score, which never saw the underside of the
+    body and only breaks ties here. A wide chord grips harder as well, because
+    the closing force grows with the gap the pads are held open at.
+    """
+    from .control import TRANSFER_Z, transfer_reachable, valid_grasp_pose
+
+    floor_xy = np.asarray(basket_floor, dtype=float)[:2]
+    executable: list[tuple[int, np.ndarray, dict]] = []
+    stats = {"total": len(candidates.poses_base_tcp), "verticalized": 0, "over_rim": 0, "blocked": 0}
+    for index, pose in enumerate(candidates.poses_base_tcp):
+        vertical = verticalize_grasp(pose) if verticalize else pose
+        if vertical is None:
+            continue
+        stats["verticalized"] += 1
+        pinch = grasp_pinch(candidates.points_base, vertical, max_lateral=max_lateral)
+        if pinch is None:
+            continue
+        # Re-centre the tcp on the material the pads will close on. The shift
+        # runs along the jaw axis, so reachability has to be re-checked.
+        shifted = vertical.copy()
+        shifted[:3, 3] += pinch["shift_m"] * vertical[:3, 1]
+        # The open jaws span ~9 cm, so a grasp point inside the basket's
+        # footprint drives a pad into the rim on the way down. Props only end up
+        # there after being shoved.
+        if np.linalg.norm(shifted[:2, 3] - floor_xy) < .12:
+            stats["over_rim"] += 1
+            continue
+        if not valid_grasp_pose(controller, shifted, min_downward=min_downward,
+                                max_closing_vertical=max_closing_vertical):
+            continue
+        # The transfer reuses this yaw, so it has to survive the trip. This is
+        # checked from the grasp solution rather than from home: a candidate
+        # that passes here but not there turns the wrist while it holds the body.
+        if not transfer_reachable(controller, shifted, floor_xy, TRANSFER_Z):
+            stats["blocked"] += 1
+            continue
+        executable.append((index, shifted, pinch))
+    observed_low = float(candidates.points_base[:, 2].min())
+    observed_high = float(candidates.points_base[:, 2].max())
+    body = max(observed_high - observed_low, 1e-3)
+    mid_low, mid_high = observed_low + .25 * body, observed_low + .75 * body
+    executable.sort(key=lambda item: (
+        round(item[2]["lat_m"], 3),
+        not (mid_low <= item[1][2, 3] <= mid_high),
+        -round(item[2]["width_m"], 3),
+        round(item[2]["penalty"], 2)))
+    stats["executable"] = len(executable)
+    stats["mid_body"] = sum(mid_low <= pose[2, 3] <= mid_high for _, pose, _ in executable)
+    stats["mid_low"], stats["mid_high"] = mid_low, mid_high
+    return executable, stats
+
+
 def estimate_basket_floor(frame: RGBDFrame, calibration: CameraCalibration,
                           basket: Segmentation, plane_tolerance: float = 0.003) -> np.ndarray:
-    """Basket inner-floor centre in the base frame from a basket mask.
+    """Basket inner-floor centre in the base frame from a basket mask."""
+    return _basket_floor(frame, calibration, basket, plane_tolerance)[0]
 
-    Mirrors the basket half of ``locate_targets`` so the GraspGenX backend can
-    obtain a release target without recomputing the cube-specific top face.
+
+def _basket_floor(frame: RGBDFrame, calibration: CameraCalibration, basket: Segmentation,
+                  plane_tolerance: float) -> tuple[np.ndarray, dict[str, Any]]:
+    """Basket inner-floor centre plus the measurements it was derived from.
+
+    The horizontal centre comes from the rim's 3-D extent rather than from the
+    rim's pixel bounding box: under perspective the image centre of the rim and
+    the image centre of the floor do not coincide, so mixing the two biases the
+    release point sideways.
     """
     basket_valid = basket.mask & np.isfinite(frame.depth) & (frame.depth > 0)
     basket_rows, basket_columns = np.nonzero(basket_valid)
@@ -775,4 +820,9 @@ def estimate_basket_floor(frame: RGBDFrame, calibration: CameraCalibration,
     floor_height = float(calibration.backproject(center_uv, floor_depth)[2])
     if rim_height - floor_height <= 2 * plane_tolerance:
         raise PerceptionError("Basket center patch does not resolve an inside floor below its rim")
-    return np.array([basket_xy[0], basket_xy[1], floor_height])
+    floor = np.array([basket_xy[0], basket_xy[1], floor_height])
+    floor_uv, _ = calibration.project(floor)
+    return floor, {"basket_center_uv": floor_uv.tolist(), "basket_floor_depth_m": floor_depth,
+                   "basket_rim_height_m": rim_height, "basket_rim_plane_pixels": len(rim_points),
+                   "basket_floor_depth_spread_m": depth_spread,
+                   "basket_floor_patch_radius_pixels": radius}

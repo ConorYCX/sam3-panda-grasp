@@ -122,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         "prompts": {"cube": args.prompt.strip(), "basket": args.basket_prompt.strip()}
         if args.backend == "sam" else None,
     }
-    # A failed/interrupted new run must never leave an earlier success report.
+    # Starting a run resets result.json so a stale success report from an earlier run is never reused.
     (args.output / "result.json").write_text(
         json.dumps({"success": False, "status": "running", **request_metadata}, indent=2, ensure_ascii=False),
         encoding="utf-8")
@@ -199,11 +199,9 @@ def run(args: argparse.Namespace) -> int:
             return overview.render().copy()
 
         def hold_viewer() -> None:
-            """Idle with the window open so the finished pose can be inspected.
+            """Keep the interactive window open after a run so the final pose can be inspected.
 
-            Both grasp backends call this: the learned path returns straight out
-            of the shared context, so without it --keep-open only held the viewer
-            for the heuristic sequence.
+            Shared by both grasp backends; returns when the user closes the window.
             """
             if viewer is not None and args.keep_open:
                 while viewer.is_running():
@@ -358,11 +356,10 @@ def _run_graspgenx(args, model, data, controller, frame, calibration, output,
                    perception_metadata, actual_device) -> int:
     """GraspGenX 6-DOF backend: SAM 3 masks -> base-frame cloud -> learned grasps."""
     import numpy as np
-    from .control import (TRANSFER_Z, grasp_and_place_with_pose, over_basket, rewind_arm,
-                          transfer_reachable, valid_grasp_pose)
-    from .vision import (GraspGenXSamplerPlanner, estimate_basket_floor, grasp_pinch,
+    from .control import grasp_and_place_with_pose, over_basket, return_home
+    from .vision import (GraspGenXSamplerPlanner, estimate_basket_floor,
                          plan_grasp_candidates_from_segments, segmentation_overlay,
-                         verticalize_grasp)
+                         select_executable_grasps)
 
     planner = GraspGenXSamplerPlanner(
         checkpoints=args.grasp_checkpoint, assets_dir=args.grasp_assets,
@@ -375,78 +372,23 @@ def _run_graspgenx(args, model, data, controller, frame, calibration, output,
     basket_state: list = []
 
     def executable_from(candidates, floor):
-        """Keep only the candidates a tabletop parallel jaw can execute."""
-        executable = []
-        verticalized = 0
-        over_rim = 0
-        blocked = 0
-        for index, pose in enumerate(candidates.poses_base_tcp):
-            # Keep the candidate's grasp point and yaw, but always come straight
-            # down: GraspGenX's sideways approaches put the low finger through
-            # the tabletop.
-            vertical = verticalize_grasp(pose) if args.grasp_verticalize else pose
-            if vertical is None:
-                continue
-            verticalized += 1
-            pinch = grasp_pinch(candidates.points_base, vertical,
-                                max_lateral=args.grasp_max_lateral)
-            if pinch is None:
-                continue
-            # Re-centre the tcp on the material the pads will close on, then
-            # validate the shifted pose. The shift is taken along the jaw axis
-            # (column 1), which this filter keeps nearly horizontal, so
-            # reachability is re-checked.
-            shifted = vertical.copy()
-            shifted[:3, 3] += pinch["shift_m"] * vertical[:3, 1]
-            # The open jaws span ~9 cm, so a grasp point inside the basket's
-            # footprint drives a pad into the rim on the way down (measured as
-            # 3-13 cm descend errors). Props only end up there after being shoved.
-            if np.linalg.norm(shifted[:2, 3] - np.asarray(floor)[:2]) < .12:
-                over_rim += 1
-                continue
-            if not valid_grasp_pose(controller, shifted,
-                                    min_downward=args.grasp_min_downward,
-                                    max_closing_vertical=args.grasp_max_closing_vertical):
-                continue
-            # The transfer reuses this yaw, so it has to survive the trip. This
-            # is checked from the grasp solution rather than from home: a
-            # candidate that passes here but not there ends up turning the wrist
-            # up to 90 deg while it holds the body.
-            if not transfer_reachable(controller, shifted, np.asarray(floor)[:2], TRANSFER_Z):
-                blocked += 1
-                continue
-            executable.append((index, shifted, pinch))
+        """Run the shared candidate funnel and report where candidates were lost."""
+        executable, stats = select_executable_grasps(
+            candidates, floor, controller, min_downward=args.grasp_min_downward,
+            max_closing_vertical=args.grasp_max_closing_vertical,
+            max_lateral=args.grasp_max_lateral, verticalize=args.grasp_verticalize)
         if not executable:
             raise RuntimeError(
-                f"None of the {len(candidates.poses_base_tcp)} GraspGenX candidates is "
-                f"table-safe, IK-reachable and pinches the observed body "
-                f"({verticalized} kept a usable yaw, {over_rim} sat over the basket, "
-                f"{blocked} cannot hold their yaw over the basket); "
+                f"None of the {stats['total']} GraspGenX candidates is table-safe, "
+                f"IK-reachable and pinches the observed body "
+                f"({stats['verticalized']} kept a usable yaw, {stats['over_rim']} sat over "
+                f"the basket, {stats['blocked']} cannot hold their yaw over the basket); "
                 f"try a different --prompt mask")
-        # The fingertip pad is only 1.7 cm tall and 1.7 cm wide, so a grasp placed
-        # NEAR the top of a 6-7 cm body squeezes it out, and a grasp offset
-        # sideways puts the body under one pad only (the jaws then close on air).
-        # Replaying 400 candidates made the second effect dominant: |lateral| <=
-        # ~7 mm always held the lift, >= ~7 mm always failed. So the lateral
-        # offset leads the sort, then the mid-body band, then the widest chord:
-        # the jaws close on ~50 N/m of stiffness, so a 4 cm span grips several
-        # times harder than a 1.5 cm sliver. The sort is stable, so scores still
-        # break ties.
-        observed_low = float(candidates.points_base[:, 2].min())
-        observed_high = float(candidates.points_base[:, 2].max())
-        body = max(observed_high - observed_low, 1e-3)
-        mid_low, mid_high = observed_low + .25 * body, observed_low + .75 * body
-        executable.sort(key=lambda item: (
-            round(item[2]["lat_m"], 3),
-            not (mid_low <= item[1][2, 3] <= mid_high),
-            -round(item[2]["width_m"], 3),
-            round(item[2]["penalty"], 2)))
-        middle = sum(mid_low <= pose[2, 3] <= mid_high for _, pose, _ in executable)
-        print(f"GraspGenX: {len(executable)} of {len(candidates.poses_base_tcp)} candidates "
-              f"pinch the body, are table-safe and reachable; {middle} of them grasp the "
-              f"[{mid_low:.3f}, {mid_high:.3f}] m mid-body band"
-              + (f"; {blocked} turned down because the wrist cannot hold their yaw "
-                 f"over the basket" if blocked else ""), flush=True)
+        print(f"GraspGenX: {len(executable)} of {stats['total']} candidates pinch the body, "
+              f"are table-safe and reachable; {stats['mid_body']} of them grasp the "
+              f"[{stats['mid_low']:.3f}, {stats['mid_high']:.3f}] m mid-body band"
+              + (f"; {stats['blocked']} turned down because the wrist cannot hold their yaw "
+                 f"over the basket" if stats["blocked"] else ""), flush=True)
         return executable
 
     def perceive(fresh, tag: str = "", cube_prompt: str | None = None):
@@ -513,13 +455,11 @@ def _run_graspgenx(args, model, data, controller, frame, calibration, output,
         candidates, coor2, executable, _ = perceive(frame, tag=tag,
                                                    cube_prompt=cube_prompt)
 
-        # Convex, single-view objects often slip out of a parallel jaw, so a failed
-        # attempt is not fatal. Only the ARM is rewound: the body keeps the pose
-        # physics gave it. Rewinding the whole keyframe teleported the body back to
-        # its start position on the very next frame, which read as the object
-        # climbing back into the jaws. Once the body has drifted far enough that the
-        # candidate list no longer describes it, a fresh frame is captured and the
-        # grasp re-planned, so the arm goes and picks the body up where it lies.
+        # Convex, single-view objects can slip out of a parallel jaw, so a failed
+        # attempt triggers a retry. Rewind only the arm joints and let the body keep
+        # its physical pose (rewinding the full keyframe would teleport the body back
+        # to its initial pose). If the body moves more than grasp_replan_drift, capture
+        # a fresh frame and re-plan from where it now lies.
         attempts: list[dict] = []
         chosen_index, chosen_pose, motions = -1, None, None
         queue = list(executable)
@@ -559,11 +499,12 @@ def _run_graspgenx(args, model, data, controller, frame, calibration, output,
                                 "object_drift_m": drift, "perception_round": rounds})
                 print(f"Candidate #{index} failed ({error}); the body is "
                       f"{drift * 1000:.1f} mm from the frame it was planned on", flush=True)
-                rewind_arm(controller)
-                # A body that came out of the jaws over the basket is placed, even
-                # though the motion sequence ended in an error. Check it here: the
-                # re-perception below can fail and break out of the loop, which used
-                # to turn a dropped-into-the-basket body into a reported slip.
+                # 失败后同样先抬升再回到起点：手臂不会压在物体上，下一轮感知也能
+                # 从 home 位姿拍到没有连杆遮挡的全桌面。
+                return_home(controller, on_stage=on_stage)
+                # A body that dropped out of the jaws over the basket is already placed,
+                # even if the motion sequence raised an error. Check this before
+                # re-perception, since re-perception can fail and exit the loop early.
                 if over_basket(controller, coor2, object_name):
                     print("The body fell inside the basket; counting the drop as placed",
                           flush=True)
@@ -571,15 +512,6 @@ def _run_graspgenx(args, model, data, controller, frame, calibration, output,
                     break
                 if not args.grasp_replan or drift <= args.grasp_replan_drift:
                     continue
-                # Back off to a safe height before re-planning, so the new approach
-                # does not sweep sideways through the body lying next to the jaws.
-                recover = controller.tcp_position().copy()
-                recover[2] = min(max(float(recover[2]), .16), .26)
-                try:
-                    controller.move(recover, 1.0, "recover",
-                                    rotation=controller.tcp_rotation())
-                except RuntimeError:
-                    pass
                 try:
                     frame = camera.capture()
                     write_rgb(f"rgb{tag}_attempt{len(attempts)}.png", frame.rgb)
@@ -613,6 +545,9 @@ def _run_graspgenx(args, model, data, controller, frame, calibration, output,
                        "grasp_attempts": attempts, "placed_without_grasp": placed_directly,
                        "control": motions, **perception_metadata})
         write_json(f"result{tag}.json" if tag else "result.json", result)
+        # 不论成败都先抬升并平滑回到起点，再拍最终画面：手臂不悬在篮子上方遮挡
+        # 相机，录像也以 home 位姿收尾。
+        return_home(controller, on_stage=on_stage)
         write_rgb(f"rgb_final{tag}.png" if tag else "rgb_final.png", camera.capture().rgb)
         print(f"{object_name}: "
               f"{'placed in the basket' if result['success'] else 'left on the table'}",
@@ -625,24 +560,24 @@ def _run_graspgenx(args, model, data, controller, frame, calibration, output,
         if tag:
             print(f"\n=== Target {index + 1} of {len(targets)}: {object_name} "
                   f"({cube_prompt!r}) ===", flush=True)
-            if index:
-                # Stow the arm where the overhead camera sees the whole table, so
-                # the next body is photographed without links in the way.
-                rewind_arm(controller)
-        if len(targets) > 1:
-            try:
-                results.append(grasp_one(object_name, cube_prompt, tag,
-                                         frame if index == 0 else camera.capture()))
-            except (RuntimeError, ValueError) as error:
-                # A body that cannot be described at all - too few visible points
-                # for the sampler, or no table-safe candidate - used to end the
-                # whole run. Here it only costs its own pickup.
-                print(f"{object_name}: skipped ({error})", flush=True)
-                results.append({"object": object_name, "grasp_prompt": cube_prompt,
-                                "success": False, "error": str(error),
-                                "grasp_attempts": []})
-        else:
-            results.append(grasp_one(object_name, cube_prompt, tag, frame))
+        try:
+            if len(targets) > 1:
+                try:
+                    results.append(grasp_one(object_name, cube_prompt, tag,
+                                             frame if index == 0 else camera.capture()))
+                except (RuntimeError, ValueError) as error:
+                    # In a multi-object sequence, skip a body that has too few visible
+                    # points for the sampler or no table-safe grasp candidate, and
+                    # continue with the remaining bodies.
+                    print(f"{object_name}: skipped ({error})", flush=True)
+                    results.append({"object": object_name, "grasp_prompt": cube_prompt,
+                                    "success": False, "error": str(error),
+                                    "grasp_attempts": []})
+            else:
+                results.append(grasp_one(object_name, cube_prompt, tag, frame))
+        finally:
+            # 兜底：感知或规划中途抛错时手臂可能停在半空，同样要抬升并回到起点。
+            return_home(controller)
     if len(targets) > 1:
         write_rgb("rgb_final.png", camera.capture().rgb)
         result = {"success": all(item["success"] for item in results),

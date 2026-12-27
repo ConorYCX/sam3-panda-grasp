@@ -31,7 +31,7 @@ done
 printf 'Setup Python: %s\n' "$PROJECT_PYTHON"
 cd -- "$PROJECT_ROOT"
 if [[ "$BASE_ONLY" -eq 1 ]]; then
-  "$PROJECT_PYTHON" -I -m pip --isolated install --no-user -r requirements-base.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+  "$PROJECT_PYTHON" -I -m pip --isolated install --no-user -e "$PROJECT_ROOT[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple
 else
   "$PROJECT_PYTHON" -I -c 'import sys; sys.version_info >= (3, 12) or sys.exit("SAM 3 requires Python 3.12+. Create a new environment, e.g. conda create -n mujoco_sam3 python=3.12 pip")'
   "$PROJECT_PYTHON" -I -m pip --isolated install --no-user -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple

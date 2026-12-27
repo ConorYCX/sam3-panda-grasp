@@ -6,10 +6,10 @@ Usage:
     python scripts/run_agent.py --instruction "pick up the blue cube" --viewer
     python scripts/run_agent.py --instruction "依次抓取黄色和绿色物体" --max-steps 20
 
-Environment variables:
-    AGENT_LLM_BASE_URL  - OpenAI-compatible API endpoint (default: https://api.openai.com/v1)
-    AGENT_LLM_API_KEY   - API key
-    AGENT_LLM_MODEL     - Model name (default: gpt-4o)
+Environment variables (also read from project-root .env if present):
+    AGENT_LLM_BASE_URL  - OpenAI-compatible API endpoint (default: see agent.py DEFAULT_LLM_BASE_URL)
+    AGENT_LLM_API_KEY   - API key (required; .env file is git-ignored)
+    AGENT_LLM_MODEL     - Model name (default: qwen3.8-max)
     MUJOCO_GL           - Rendering backend (auto-set to egl for headless)
 """
 from __future__ import annotations
@@ -39,8 +39,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="SAM3 权重路径（默认自动查找 checkpoints/）")
     p.add_argument("--device", default="cuda",
                    help="推理设备 (default: cuda)")
-    p.add_argument("--sam-threshold", type=float, default=0.15,
-                   help="SAM3 置信度阈值，篮子得分较低需 0.15 (default: 0.15)")
+    p.add_argument("--sam-threshold", type=float, default=0.3,
+                   help="SAM3 置信度阈值 (default: 0.3)。本场景有效提示词实测得分 0.50~0.91，"
+                        "0.3 能保留全部有效目标，同时滤掉 0.15~0.24 的低分误检")
     p.add_argument("--width", type=int, default=960,
                    help="相机渲染宽度（GraspGenX 需 ≥960 以保证点云足够，否则候选全被筛掉）")
     p.add_argument("--height", type=int, default=720,
@@ -52,7 +53,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--viewer", action="store_true",
                    help="显示 MuJoCo 可视化窗口")
     p.add_argument("--realtime", action="store_true",
-                   help="以实时速度运行仿真（配合 --viewer 使用，看清动作过程）")
+                   help="把物理仿真节拍对齐墙钟时间（无窗口时也能用，只是跑得慢）")
+    p.add_argument("--record", action="store_true",
+                   help="把整轮仿真写成 overview.mp4（640x480、20 fps），"
+                        "并保存每次拍照的 RGB 与分割叠加图")
     p.add_argument("--max-steps", type=int, default=15,
                    help="Agent 最大推理步数 (default: 15)")
     p.add_argument("--output", type=Path, default=ROOT / "outputs/agent_demo",
@@ -72,6 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     # viewer 模式需要 glfw（窗口渲染），headless 用 egl（离屏渲染）
     gl_backend = "glfw" if args.viewer else "egl"
     os.environ["MUJOCO_GL"] = gl_backend
+
+    # .env 只能补入未设置的键，且必须在任何 panda_pick_place 导入之前完成：
+    # agent → tools → control 会拉起 mujoco，而 mujoco 在首次导入时就冻结 MUJOCO_GL。
+    from panda_pick_place.agent import load_env_file
+    load_env_file(ROOT / ".env")
 
     # --- Validate scene ---
     if not args.scene.is_file():
@@ -105,11 +114,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"LLM Model: {model}")
         print(f"LLM Base URL: {base_url}")
         print(f"LLM API Key: {key_display}")
-        if api_key == "sk-placeholder":
-            print("\n⚠️  API Key 未配置！请通过以下任一方式设置：")
-            print("  方法1: export AGENT_LLM_API_KEY='sk-your-key'")
-            print("  方法2: --api-key sk-your-key")
-            print("  方法3: 修改 src/panda_pick_place/agent.py 中的 DEFAULT_LLM_API_KEY")
+        if not api_key or api_key == "sk-placeholder":
+            print("\n提示：API Key 未配置。正式运行前请任选一种方式设置：")
+            print("  方法1（推荐）: 在项目根目录 .env 文件写入 AGENT_LLM_API_KEY=sk-your-key")
+            print("  方法2: export AGENT_LLM_API_KEY='sk-your-key'")
+            print("  方法3: 命令行加 --api-key sk-your-key")
         print("\n=== Dry Run 完成 ===")
         return 0
 
@@ -119,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     from panda_pick_place.agent import LLMClient, agent_loop
 
     # --- Build tools ---
+    args.output.mkdir(parents=True, exist_ok=True)
     tools = RobotTools(
         scene=args.scene,
         backend=args.backend,
@@ -130,6 +140,8 @@ def main(argv: list[str] | None = None) -> int:
         grasp_checkpoint=args.grasp_checkpoint,
         grasp_assets=args.grasp_assets,
         viewer=args.viewer,
+        realtime=args.realtime,
+        record=args.output / "overview.mp4" if args.record else None,
     )
 
     # --- Build LLM client ---
@@ -140,7 +152,6 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # --- Run agent ---
-    args.output.mkdir(parents=True, exist_ok=True)
     print(f"\n{'#'*60}")
     print(f"# LLM Agent 抓取演示")
     print(f"# 指令: {args.instruction}")

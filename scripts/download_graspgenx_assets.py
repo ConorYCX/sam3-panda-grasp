@@ -14,6 +14,8 @@ Layout produced (matching ``graspgenx/_setup_dependencies.py``):
 Usage:
     python scripts/download_graspgenx_assets.py [--repo PATH] [--checkpoints-only]
                                                [--grippers-only] [--verify-only]
+    Default --repo is the project-local GraspGenX/ (override with --repo or
+    the GRASPGENX_REPO environment variable).
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ import os
 import sys
 from pathlib import Path
 
-DEFAULT_REPO = Path("/home/conor/GraspGenX-main")
+DEFAULT_REPO = Path(__file__).resolve().parents[1] / "GraspGenX"
 CHECKPOINT_REPO = "adithyamurali/GraspGenXModel"
 GRIPPER_REPO = "adithyamurali/gripper_descriptions"
 GRIPPER_NAME = "franka_panda"
